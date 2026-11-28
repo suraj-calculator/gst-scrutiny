@@ -346,7 +346,8 @@ STATE_NAME_TO_CODE = {
     "TRIPURA": "16", "MEGHALAYA": "17", "ASSAM": "18", "WEST BENGAL": "19",
     "JHARKHAND": "20", "ODISHA": "21", "ORISSA": "21", "CHHATTISGARH": "22",
     "MADHYA PRADESH": "23", "GUJARAT": "24", "DAMAN AND DIU": "25",
-    "DADRA AND NAGAR HAVELI": "26", "MAHARASHTRA": "27", "ANDHRA PRADESH": "37",
+    "DADRA AND NAGAR HAVELI": "26",
+    "DADRA AND NAGAR HAVELI AND DAMAN AND DIU": "26", "MAHARASHTRA": "27", "ANDHRA PRADESH": "37",
     "KARNATAKA": "29", "GOA": "30", "LAKSHADWEEP": "31", "KERALA": "32",
     "TAMIL NADU": "33", "PUDUCHERRY": "34", "ANDAMAN AND NICOBAR ISLANDS": "35",
     "TELANGANA": "36", "LADAKH": "38", "OTHER TERRITORY": "97",
@@ -1067,6 +1068,8 @@ def check_b2c_large_ewb(b2cl_by_month, ewb_out_rows):
         if e["docno"]:
             ewb_by_invno.setdefault(e["docno"], []).append(e)
     for m in sorted(b2cl_by_month, key=lambda x: _month_key(x)):
+        if not mpu.ewb_covered("out", m):
+            continue
         for inv in b2cl_by_month[m]:
             if inv["invno"] not in ewb_by_invno:
                 F.append(Finding("B2", "Inter-state B2C-Large invoice with no matching EWB", FLAG,
@@ -1078,7 +1081,7 @@ def check_b2c_large_ewb(b2cl_by_month, ewb_out_rows):
     if not any(f.severity == FLAG for f in F):
         F.append(Finding("B2", "Inter-state B2C-Large invoice with no matching EWB", PASS,
             "Every B2C-Large invoice found in the supplied months has a matching Outward EWB by "
-            "invoice number."))
+            "invoice number." + mpu.ewb_coverage_note("out")))
     return F
 
 
@@ -1242,6 +1245,8 @@ def check_below_ewb_threshold(g1_lines_by_month, ewb_out_rows, self_gstin):
     self_state = gstin_state(self_gstin)
     ewb_invnos = {e["docno"] for e in ewb_out_rows if e["docno"]}
     for m in sorted(g1_lines_by_month, key=lambda x: _month_key(x)):
+        if not mpu.ewb_covered("out", m):
+            continue
         for inv in g1_lines_by_month[m]:
             if inv["sheet"] != "b2b, sez, de_inv" or not inv["invno"]:
                 continue
@@ -1256,7 +1261,8 @@ def check_below_ewb_threshold(g1_lines_by_month, ewb_out_rows, self_gstin):
                     numbers=dict(month=m, invno=inv["invno"], value=value)))
     if not F:
         F.append(Finding("#2", "Inter-state invoice just below Rs.50K EWB threshold, no EWB", PASS,
-            "No inter-state invoice in the Rs.45,000-49,999 band was found without a matching EWB."))
+            "No inter-state invoice in the Rs.45,000-49,999 band was found without a matching EWB."
+            + mpu.ewb_coverage_note("out")))
     return F
 
 
@@ -1480,6 +1486,8 @@ def check_cn_vs_inward_ewb(cdnr_by_month, ewb_in_rows):
     for e in ewb_in_rows:
         ewb_in_by_gstin.setdefault(e["from_gstin"], []).append(e)
     for m in sorted(cdnr_by_month, key=lambda x: _month_key(x)):
+        if not mpu.ewb_covered("in", m):
+            continue
         for cn in cdnr_by_month[m]:
             note_value = cn["taxable"] + cn["igst"] + cn["cgst"] + cn["sgst"]
             candidates = ewb_in_by_gstin.get(cn["gstin"], [])
@@ -1496,7 +1504,7 @@ def check_cn_vs_inward_ewb(cdnr_by_month, ewb_in_rows):
         F.append(Finding("#11", "Credit note with no comparable Inward EWB (paper CN risk)", INFO,
             "Either every CN found a comparable Inward EWB from the same counterparty, or no "
             "counterparty in the CN data had any Inward EWB at all to compare against (approximate "
-            "check -- treat PASS-like results here cautiously)."))
+            "check -- treat PASS-like results here cautiously)." + mpu.ewb_coverage_note("in")))
     return F
 
 

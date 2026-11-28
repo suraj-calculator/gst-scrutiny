@@ -912,6 +912,22 @@ def write_master_dashboard(ws, month_results, months_covered, months_gap, rect_p
                   "a month between the earliest and latest month supplied that has NO GSTR-1+GSTR-3B pair; "
                   "this is NOT the same as 'nothing was supplied for that FY' if the FY itself wasn't in "
                   "scope for this run at all.").font = Font(size=10, bold=True, color="9C0006")
+    # Input problems that make figures unreliable must be visible before any finding is read.
+    notices = [f.numbers["integrity"] for f in (flow_findings or []) if (f.numbers or {}).get("integrity")]
+    for direction, word in (("out", "OUTWARD"), ("in", "INWARD")):
+        missing = [m for m in months_covered if not mpu.ewb_covered(direction, m)]
+        if direction in mpu.EWB_COVERAGE and mpu.EWB_COVERAGE[direction] and missing:
+            notices.insert(0, f"{word} E-WAY BILL DATA covers {mpu.ewb_coverage_text(direction)} only. "
+                              f"{', '.join(missing)} NOT TESTED (shown as SKIPPED).")
+    if notices:
+        c = ws.cell(5, 1, "READ FIRST:  " + "  ||  ".join(dict.fromkeys(notices)))
+        c.font = Font(size=10, bold=True, color="9C0006")
+        c.fill = PatternFill("solid", fgColor="FFC7CE")
+        c.alignment = Alignment(wrap_text=True, vertical="top")
+        ws.merge_cells("A5:J5")
+        ws.row_dimensions[5].height = 18 * max(2, len(c.value) // 150 + 1)
+        for n in dict.fromkeys(notices):
+            print(f"*** WARNING: {n}")
 
     # items: (rank, month, pipeline, ref, title, result, detail, amount, source_ref)
     items = []
@@ -2589,6 +2605,24 @@ def main(folder="."):
     raw.FY_4B2_BY_MONTH = fy_4b2_by_month
     raw.FY_RCM_BY_MONTH = fy_rcm_by_month
 
+    mpu.set_ewb_coverage(ewb_out_rows, ewb_in_rows)
+    raw.FY_EWB_IN = ewb_in_rows
+    raw.FY_EWB_OUT_DOCS = {str(r["docno"]).strip().upper() for r in ewb_out_rows if r.get("docno")}
+    g1_index = {}
+    for m in months_covered:
+        try:
+            for x in flow.read_gstr1_b2b_ff(res["gstr1_month_map"].get(m), m):
+                key = str(x.get("invno", "")).strip().upper()
+                if key:
+                    g1_index.setdefault(key, []).append((m, x.get("gstin", ""), x.get("taxable", 0.0)))
+        except Exception as ex:          # noqa: BLE001 - the index only softens flags; never stop a run
+            print(f"[warn] GSTR-1 {m} not indexed for e-way bill matching ({ex}).")
+    raw.FY_G1_INDEX = g1_index
+    raw.FY_START_DATE = None
+    if months_covered:
+        _y, _m = _month_sort_key(months_covered[0])
+        raw.FY_START_DATE = _dt.date(_y, _m, 1)
+
     # ---- Bug 3 pre-pass: FY-wide GSTR-2B invoice-level index, keyed by (supplier GSTIN,
     #      invoice/note number), spanning EVERY month -- not just the month an inward EWB
     #      happens to fall in. CONFIRMED against real data: several inward EWB movements have
@@ -2602,12 +2636,15 @@ def main(folder="."):
     #      it is.
     print("Reading FY-wide GSTR-2B invoice index (for the EWB-In late-filing timing check)...")
     fy_2b_index = {}
+    fy_2b_lines = {"b2b": [], "cdnr": []}
     for m in months_covered:
         twobpath_m = res["gstr2b_month_map"].get(m)
         if not twobpath_m:
             continue
         try:
             r2b = raw.parse_2b_excel(twobpath_m, m)
+            for _k in ("b2b", "cdnr"):
+                fy_2b_lines[_k].extend(dict(x, _stmt=m) for x in r2b.get(_k, []))
             for x in r2b.get("b2b", []):
                 key = (str(x["gstin"]).strip().upper(), str(x["invno"]).strip().upper())
                 fy_2b_index.setdefault(key, []).append((m, x))
@@ -2617,6 +2654,7 @@ def main(folder="."):
         except Exception:
             continue
     raw.FY_2B_INVOICE_INDEX = fy_2b_index
+    raw.FY_2B_LINES = fy_2b_lines if (fy_2b_lines["b2b"] or fy_2b_lines["cdnr"]) else None
 
     month_results = []
     month_g1_lines = {}

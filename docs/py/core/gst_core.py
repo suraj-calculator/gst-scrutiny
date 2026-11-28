@@ -113,6 +113,49 @@ def unit_of(month):
     return None
 
 
+# ---------------------------------------------------------------------------------------------------
+# E-WAY BILL COVERAGE - "a file was supplied" says nothing about WHICH months it covers. A month outside the
+# first..last month present in a direction's export has NO DATA: it must be reported as not tested, never as
+# goods that did not move.
+# ---------------------------------------------------------------------------------------------------
+EWB_COVERAGE = {}          # "out" / "in" -> set of 'Mon-YY' labels (first..last month in the file)
+
+
+def _month_index(label):
+    num = {v: k for k, v in CAL_MONTH_ABBR.items()}
+    return (2000 + int(label[-2:])) * 12 + num[label[:3]] - 1
+
+
+def set_ewb_coverage(out_rows, in_rows):
+    EWB_COVERAGE.clear()
+    for key, rows in (("out", out_rows), ("in", in_rows)):
+        idx = [_month_index(r["month"]) for r in rows or [] if r.get("month")]
+        EWB_COVERAGE[key] = ({f"{CAL_MONTH_ABBR[i % 12 + 1]}-{str(i // 12)[2:]}" for i in range(min(idx), max(idx) + 1)}
+                             if idx else set())
+
+
+def ewb_covered(direction, label):
+    """True when the direction's e-way bill data covers every month of the period (or coverage was never set)."""
+    if direction not in EWB_COVERAGE:
+        return True
+    return all(m in EWB_COVERAGE[direction] for m in unit_months(label))
+
+
+def ewb_coverage_note(direction):
+    """' (...)' suffix for FY-wide e-way bill findings when coverage is limited, else ''."""
+    if direction not in EWB_COVERAGE:
+        return ""
+    return (f" Only months with {'outward' if direction == 'out' else 'inward'} e-way bill data are tested "
+            f"({ewb_coverage_text(direction)}).")
+
+
+def ewb_coverage_text(direction):
+    months = sorted(EWB_COVERAGE.get(direction) or [], key=_month_index)
+    if not months:
+        return "no months"
+    return months[0] if len(months) == 1 else f"{months[0]} to {months[-1]}"
+
+
 PARTIAL_UNITS = {}      # anchor -> months of that quarter for which the GSTR-1 (or 3B) has no data
 
 

@@ -802,10 +802,15 @@ def build_itc_annual_summary(ctx):
         diff_2a = t8a_total - T["avail_2a"] if any2a else None
         diff_2b = t8a_total - T["avail_2b"] if any2b else None
         no_reasons = (t8a.get("totals") or {}).get("no_reason_breakdown") or {}
+        gap_limit = max(MATERIAL, 0.10 * abs(t8a_total))
+        bad = [n for n, d in (("2A", diff_2a), ("2B", diff_2b)) if d is not None and abs(d) > gap_limit]
+        warning = (f"DATA CHECK FAILED: the {' and '.join(bad)} total differs from Table 8A by more than 10%. "
+                   f"A gap this size is not ordinary timing -- verify the input files (missing, duplicated or "
+                   f"wrong-period downloads) before relying on any 2A/2B/ITC figure. ") if bad else ""
         findings.append(Finding(
             "F1a", "ITC Available cross-check -- Table 8A (government-computed, from 2A, "
-                   "auto-populated into GSTR-9)", "INFO",
-            f"Table 8A FY total: {_f(t8a_total)}. Vs this sheet's 2A figure: "
+                   "auto-populated into GSTR-9)", "REVIEW" if bad else "INFO",
+            warning + f"Table 8A FY total: {_f(t8a_total)}. Vs this sheet's 2A figure: "
             f"{('difference ' + _f(diff_2a)) if diff_2a is not None else 'n/a (2A not available)'}. "
             f"Vs this sheet's 2B figure: {('difference ' + _f(diff_2b)) if diff_2b is not None else 'n/a (2B not available)'}. "
             f"A third, independently-computed FY-level figure -- broad agreement across all three "
@@ -824,7 +829,8 @@ def build_itc_annual_summary(ctx):
             "taxpayer's real file); (3) cross-tabulating Table 8A's own ITC-No reasons against this "
             "sheet's 2B-side ITC-No exclusion (this session's fix) to confirm both sources agree on "
             "which specific invoices are blocked, not just the aggregate total.",
-            dict(table8a_total=t8a_total, diff_vs_2a=diff_2a, diff_vs_2b=diff_2b)))
+            dict(table8a_total=t8a_total, diff_vs_2a=diff_2a, diff_vs_2b=diff_2b,
+                 integrity=warning or None)))
     else:
         findings.append(Finding(
             "F1a", "ITC Available cross-check -- Table 8A", "SKIPPED",
@@ -1531,6 +1537,7 @@ def build_three_way(ctx):
             b = out_by_month[r["month"]]
             b[0] += _n(r.get("assess")); b[1] += _n(r.get("taxval")); b[2] += 1
     T = defaultdict(float)
+    covered = []
     for m in ctx["months"]:
         g1 = ctx["g1_by_month"].get(m, {})
         g3b = ctx["g3b_by_month"].get(m, {})
@@ -1541,13 +1548,16 @@ def build_three_way(ctx):
         b3_tax = _n(a[0]) if len(a) > 0 else 0.0
         b3_tot = sum(_n(x) for x in a[1:4]) if len(a) > 3 else 0.0
         e_ass, e_tax, e_n = out_by_month.get(m, [0.0, 0.0, 0])
+        if mpu.ewb_covered("out", m):
+            T["g1cov"] += g1_tax
+            covered.append(m)
         rows.append([m, g1_tax, b3_tax, e_ass if e_n else None, g1_tax - b3_tax,
                      (e_ass - g1_tax) if e_n else None, g1_tot, b3_tot, e_tax if e_n else None,
                      e_n or None])
         T["g1"] += g1_tax; T["3b"] += b3_tax; T["ewb"] += e_ass
         T["g1t"] += g1_tot; T["3bt"] += b3_tot; T["ewbt"] += e_tax; T["n"] += e_n
     rows.append(["FY TOTAL", T["g1"], T["3b"], T["ewb"] or None, T["g1"] - T["3b"],
-                 (T["ewb"] - T["g1"]) if T["n"] else None, T["g1t"], T["3bt"],
+                 (T["ewb"] - T["g1cov"]) if T["n"] else None, T["g1t"], T["3bt"],
                  T["ewbt"] or None, T["n"] or None])
 
     d13 = T["g1"] - T["3b"]
@@ -1559,7 +1569,10 @@ def build_three_way(ctx):
         dict(gstr1=T["g1"], gstr3b=T["3b"], difference=d13)))
 
     if T["n"]:
-        de = T["ewb"] - T["g1"]
+        de = T["ewb"] - T["g1cov"]
+        scope = ("" if len(covered) == len(ctx["months"]) else
+                 f"Compared for {mpu.ewb_coverage_text('out')} only ({len(covered)} of {len(ctx['months'])} "
+                 f"months): there is no outward e-way bill data for the other months. ")
         sev = "FLAG" if abs(de) > MATERIAL else "PASS"
         # BUG FIX (Bug 4): same reasoning as check #25 -- a services-dominant business (GSTN SAC
         # prefix '99') has little/nothing for an e-way bill to move, so EWB value falling well
@@ -1595,7 +1608,7 @@ def build_three_way(ctx):
                 "explanations exist (job-work challans, branch transfers, sales returns, "
                 "non-supply movements) and should be obtained in writing.")
         else:
-            coverage_pct = (T["ewb"] / T["g1"] * 100.0) if T["g1"] else None
+            coverage_pct = (T["ewb"] / T["g1cov"] * 100.0) if T["g1cov"] else None
             narrative = (
                 "EWB-covered movement is LOWER than GSTR-1 invoiced value -- the opposite "
                 "direction from under-billing. Commonly explained by services (no EWB required), "
@@ -1617,12 +1630,12 @@ def build_three_way(ctx):
             services_note = ""
         findings.append(Finding(
             "F5", "E-Way-Bill outward value vs invoice value (FY)", sev,
-            f"{int(T['n'])} distinct outward e-way bills carry {_f(T['ewb'])} of assessable value "
-            f"({_f(T['ewbt'])} tax), against {_f(T['g1'])} of taxable value invoiced in GSTR-1 "
+            scope + f"{int(T['n'])} distinct outward e-way bills carry {_f(T['ewb'])} of assessable value "
+            f"({_f(T['ewbt'])} tax), against {_f(T['g1cov'])} of taxable value invoiced in GSTR-1 "
             f"-- a difference of {_f(de)}. " + narrative + services_note
             + (f" {dropped} duplicate e-way-bill row(s) in the source export were excluded before "
                f"totalling." if dropped else ""),
-            dict(ewb_assessable=T["ewb"], gstr1_taxable=T["g1"], difference=de,
+            dict(ewb_assessable=T["ewb"], gstr1_taxable=T["g1cov"], difference=de,
                  ewb_count=int(T["n"]))))
     else:
         findings.append(Finding("F5", "E-Way-Bill outward value vs invoice value (FY)", "SKIPPED",
@@ -2721,7 +2734,8 @@ def _compute_r2a_vs_2b(ctx):
                                           invno=x.get("invno"), invdate=invdate_iso,
                                           taxable=0.0, tax=0.0,
                                           itc_avail=x.get("itc_avail", ""),
-                                          reason=x.get("itc_avail_reason", "")))
+                                          reason=x.get("itc_avail_reason", ""),
+                                          amends=x.get("original_invno", "") if x.get("via_amendment") else ""))
             e["taxable"] += _n(x.get("taxable"))
             e["tax"] += _n(x.get("igst")) + _n(x.get("cgst")) + _n(x.get("sgst")) + _n(x.get("cess"))
 
@@ -2861,16 +2875,20 @@ def build_r2a_vs_2b_monthly(ctx):
     fy_diff_taxable = last["cum_diff_taxable"] if last else 0.0
     fy_diff_tax = last["cum_diff_tax"] if last else 0.0
     sev = "PASS" if (last and abs(fy_diff_taxable) <= MATERIAL) else "REVIEW"
+    base = max(abs(last["cum_a_taxable"]), abs(last["cum_b_taxable"])) if last else 0.0
+    too_big = bool(base) and abs(fy_diff_taxable) > max(MATERIAL, 0.10 * base)
+    warning = ("DATA CHECK FAILED: the FY totals of 2A and 2B differ by more than 10%. This is not ordinary "
+               "timing -- verify that both inputs cover the same months once each (nothing missing or "
+               "duplicated) before relying on this comparison. ") if too_big else ""
     findings.append(Finding(
-        "G2a", "GSTR-2A vs GSTR-2B -- cumulative running total", sev,
-        (f"By FY end, cumulative 2A taxable value {_f(last['cum_a_taxable'])} against cumulative "
-         f"2B taxable value {_f(last['cum_b_taxable'])}; running difference {_f(fy_diff_taxable)} "
-         f"(tax difference {_f(fy_diff_tax)}). A small residual difference here despite larger "
-         f"MONTH-BY-MONTH swings (see the invoice-level mismatch sheet) usually means the "
-         f"mismatches are TIMING -- a late-filed or amended invoice landing in a different "
-         f"month's 2A than its matching 2B period -- and wash out over the year rather than "
-         f"representing a genuine excess claim.") if last else "No months to compare.",
-        dict(cumulative_diff_taxable=fy_diff_taxable, cumulative_diff_tax=fy_diff_tax)))
+        "G2a", "GSTR-2A vs GSTR-2B -- cumulative running total", "FLAG" if too_big else sev,
+        warning + ((f"By FY end, cumulative 2A taxable value {_f(last['cum_a_taxable'])} against cumulative "
+                    f"2B taxable value {_f(last['cum_b_taxable'])}; running difference {_f(fy_diff_taxable)} "
+                    f"(tax difference {_f(fy_diff_tax)}). 2B also carries invoices of earlier years reported "
+                    f"this year; month-by-month swings are expected where a supplier files late -- see the "
+                    f"invoice-level sheet.") if last else "No months to compare."),
+        dict(cumulative_diff_taxable=fy_diff_taxable, cumulative_diff_tax=fy_diff_tax,
+             integrity=warning or None)))
     return dict(header=["Month", "2A taxable (this month)", "2A tax", "2B taxable (this month)",
                         "2B tax", "2A cumulative taxable", "2B cumulative taxable",
                         "Cumulative taxable diff", "Cumulative tax diff"],
@@ -2891,28 +2909,42 @@ def build_r2a_vs_2b_detail(ctx):
                     findings=findings, notes=[])
     a_side, b_side = m["a_side"], m["b_side"]
     all_keys = set(a_side) | set(b_side)
-    only_2a = only_2b = both_same = both_diff = 0
+    only_2a = only_2b = only_2b_old = both_same = both_diff = 0
+    first = min((m for m in ctx["months"]), key=mpu._month_index, default=None)
+    fy_start = (f"{mpu._month_index(first) // 12}-{mpu._month_index(first) % 12 + 1:02d}-01") if first else ""
     CAP = 3000
     # Build the three exception buckets separately first, so the CAP (when it binds) preferentially
     # keeps the categories worth an officer's attention (VALUE DIFFERS, ONLY IN 2B) rather than
     # letting whichever category sorts first in GSTIN order silently crowd them out.
     diff_rows, only2b_rows, only2a_rows = [], [], []
+    # originals that GSTR-2B replaced through an amendment (B2BA), by (GSTIN, original invoice no)
+    amended = {(k[0], str(e["amends"]).upper()): e["invno"] for k, e in b_side.items() if e.get("amends")}
     for k in sorted(all_keys, key=lambda x: (x[0] or "", x[1] or "")):
         a, b = a_side.get(k), b_side.get(k)
         if a and not b:
             only_2a += 1
             only2a_rows.append([a["month"], a["gstin"], a["supplier"], a["invno"], a["invdate"],
                                 a["taxable"], a["tax"], None, None, "ONLY IN 2A",
-                                "Reported by supplier (2A) but not in 2B for this period -- likely "
-                                "lands in a later 2B (post-freeze late filing), or was never "
-                                "auto-drafted."])
+                                (f"Amended by the supplier: 2B carries it as {amended[(k[0], k[1])]} (B2BA)."
+                                 if (k[0], k[1]) in amended else
+                                 "Reported by supplier (2A) but not in 2B for this period -- likely "
+                                 "lands in a later 2B (post-freeze late filing), or was never "
+                                 "auto-drafted.")])
+        elif b and not a and str(b["invdate"] or "")[:4].isdigit() and str(b["invdate"]) < fy_start:
+            only_2b_old += 1
+            only2b_rows.append([b["month"], b["gstin"], b["supplier"], b["invno"], b["invdate"],
+                                None, None, b["taxable"], b["tax"], "ONLY IN 2B (earlier year)",
+                                "Invoice dated before the period covered, so this 2A pull does not carry it. "
+                                f"2B ITC availability: {b.get('itc_avail') or 'n/a'}"])
         elif b and not a:
             only_2b += 1
             only2b_rows.append([b["month"], b["gstin"], b["supplier"], b["invno"], b["invdate"],
                                 None, None, b["taxable"], b["tax"], "ONLY IN 2B",
-                                f"In 2B but not (any longer) in this 2A pull -- supplier may have "
-                                f"since cancelled/amended the invoice; reversal may be due if ITC "
-                                f"was already claimed. 2B ITC availability: "
+                                (f"Amended version (B2BA) of invoice {b['amends']}; the 2A sheet lists the "
+                                 f"original. " if b.get("amends") else
+                                 f"In 2B but not (any longer) in this 2A pull -- supplier may have "
+                                 f"since cancelled/amended the invoice; reversal may be due if ITC "
+                                 f"was already claimed. ") + f"2B ITC availability: "
                                 f"{b.get('itc_avail') or 'n/a'}" +
                                 (f" ({b['reason']})" if b.get("reason") else "")])
         else:
@@ -2924,9 +2956,10 @@ def build_r2a_vs_2b_detail(ctx):
                 both_diff += 1
                 diff_rows.append([a["month"], a["gstin"], a["supplier"], a["invno"], a["invdate"],
                                   a["taxable"], a["tax"], b["taxable"], b["tax"], "VALUE DIFFERS",
-                                  f"Taxable diff {_f(dv)}, tax diff {_f(dt)} -- likely a post-2B-"
-                                  f"freeze supplier amendment; 2B's frozen value is what could "
-                                  f"legally be claimed for that period. 2B ITC availability: "
+                                  f"Taxable diff {_f(dv)}, tax diff {_f(dt)} -- "
+                                  + (f"2B shows the amended version (B2BA). " if b.get("amends") else
+                                     f"likely a post-2B-freeze supplier amendment; 2B's frozen value is what "
+                                     f"could legally be claimed for that period. ") + f"2B ITC availability: "
                                   f"{b.get('itc_avail') or 'n/a'}" +
                                   (f" ({b['reason']})" if b.get("reason") else "")])
     # Priority order for the cap: VALUE DIFFERS and ONLY IN 2B first (these are the categories the
@@ -2938,15 +2971,22 @@ def build_r2a_vs_2b_detail(ctx):
                    f"ONLY-IN-2B rows over ONLY-IN-2A; {only_2a + only_2b + both_diff - CAP} "
                    f"further exception(s) exist but are not listed individually (all are counted "
                    f"in the totals above).") if (only_2a + only_2b + both_diff) > CAP else ""
+    paired = both_same + both_diff
+    warning = ("DATA CHECK FAILED: most invoices present in both 2A and 2B disagree on value. That points to "
+               "an input or processing fault, not to suppliers -- verify the files before using this sheet. ") \
+        if paired >= 20 and both_same < 0.5 * paired else ""
     findings.append(Finding(
         "G2", "GSTR-2A vs GSTR-2B -- invoice existence and value",
-        "REVIEW" if (only_2b or both_diff) else ("INFO" if only_2a else "PASS"),
-        f"Of {total_docs} distinct (GSTIN, invoice no., date, invoice type) documents across both "
+        "FLAG" if warning else ("REVIEW" if (only_2b or both_diff) else
+                                ("INFO" if (only_2a or only_2b_old) else "PASS")),
+        warning + f"Of {total_docs} distinct (GSTIN, invoice no., date, invoice type) documents across both "
         f"sources: {both_same} match exactly, {both_diff} match on key but differ in value, "
         f"{only_2a} appear only in 2A (not yet in 2B for that period -- ordinary timing), "
         f"{only_2b} appear only in 2B (no longer in this 2A pull -- worth checking whether ITC "
-        f"already claimed on these needs reversal)." + capped_note,
-        dict(only_2a=only_2a, only_2b=only_2b, both_same=both_same, both_diff=both_diff)))
+        f"already claimed on these needs reversal). A further {only_2b_old} in 2B only are dated before the "
+        f"period covered." + capped_note,
+        dict(only_2a=only_2a, only_2b=only_2b, only_2b_earlier_year=only_2b_old, both_same=both_same,
+             both_diff=both_diff, integrity=warning or None)))
     if r2a_malformed := (ctx.get("r2a_data") or {}).get("malformed_gstin"):
         findings.append(Finding(
             "G2-DQ", "Malformed GSTIN strings affecting this match", "INFO",

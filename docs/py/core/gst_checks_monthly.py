@@ -803,6 +803,7 @@ STATE = {
 }
 NAME2CODE = {v.lower(): k for k, v in STATE.items()}
 NAME2CODE["andhra pradesh"] = "37"
+NAME2CODE["dadra and nagar haveli and daman and diu"] = "26"   # merged UT, as the portal now spells it
 
 def state_code(s):
     """Pull a 2-digit state code from a GSTIN or a leading-coded string."""
@@ -1104,6 +1105,111 @@ def _own_month(date_str):
 
 
 # ----------------------------------------------------------------------
+# DOCUMENT MATCHING HELPERS
+# ----------------------------------------------------------------------
+def _as_day(v):
+    """date / datetime / 'DD/MM/YYYY' -> date, else None."""
+    if isinstance(v, _dt.datetime):
+        return v.date()
+    if isinstance(v, _dt.date):
+        return v
+    m = re.match(r"\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})", str(v or ""))
+    if not m:
+        return None
+    try:
+        return _dt.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        return None
+
+
+def _serial(docno):
+    """The running number of a document number, ignoring a financial-year part: 'JAI/2023-24/01' and '1'
+    both give '1', as do '4/22-23' and '4'."""
+    text = re.sub(r"(?<!\d)(?:20)?(\d\d)\s*-\s*(?:20)?(\d\d)(?!\d)",
+                  lambda y: " " if int(y.group(2)) == (int(y.group(1)) + 1) % 100 else y.group(0), str(docno or ""))
+    m = re.search(r"(\d+)\D*$", text)
+    return (m.group(1).lstrip("0") or "0") if m else None
+
+
+def _close(a, b):
+    """Within 1% (or Rs 2): e-way bill values are rounded and may differ slightly from the invoice."""
+    return abs(a - b) <= max(2.0, 0.01 * max(abs(a), abs(b)))
+
+
+def _nkey(g, n):
+    return (str(g).strip().upper(), str(n).strip().upper())
+
+
+class InwardMatcher:
+    """Matches inward e-way bills, grouped by (supplier GSTIN, document no), to GSTR-2B invoices / notes."""
+
+    def __init__(self, b2b_rows, cdnr_rows):
+        self.invoices, self.notes, self.by_supplier = {}, {}, {}
+        for x in b2b_rows:
+            k = _nkey(x["gstin"], x["invno"])
+            self.invoices.setdefault(k, {}).setdefault(_as_day(x.get("date")), []).append(x)
+        for c in cdnr_rows:
+            self.notes.setdefault(_nkey(c["gstin"], c["note"]), []).append(c)
+        for (g, no), by_date in self.invoices.items():
+            for day, rows in by_date.items():
+                taxable = sum(r["taxable"] for r in rows)
+                total = taxable + sum(r["igst"] + r["cgst"] + r["sgst"] for r in rows)
+                self.by_supplier.setdefault(g, []).append(
+                    dict(no=no, day=day, serial=_serial(no), taxable=taxable, total=total, rows=rows))
+
+    def match(self, key, ewbs):
+        """(how, rows). how: 'invoice-no' / 'cdnr' / 'serial' are matches, 'value' is only a possible
+        match to be verified by hand, None is no match."""
+        day = _as_day(ewbs[0].get("docdate"))
+        assess = sum(e["assess"] for e in ewbs)
+        total = assess + sum(e["taxval"] for e in ewbs)
+        by_date = self.invoices.get(key)
+        if by_date:
+            # the same number is reused across years by some suppliers: prefer the e-way bill's own date
+            rows = by_date.get(day) or by_date[max(by_date, key=lambda d: d or _dt.date.min)]
+            return "invoice-no", rows
+        if key in self.notes:
+            return "cdnr", self.notes[key]
+
+        def value_ok(inv):
+            return _close(assess, inv["taxable"]) or _close(total, inv["total"])
+        candidates = self.by_supplier.get(key[0], [])
+        serial = _serial(key[1])
+        for inv in candidates:
+            if serial and inv["serial"] == serial and day and inv["day"] == day and value_ok(inv):
+                return "serial", inv["rows"]
+        near = [i for i in candidates if value_ok(i) and day and i["day"] and abs((i["day"] - day).days) <= 3]
+        if near:
+            return "value", min(near, key=lambda i: abs((i["day"] - day).days))["rows"]
+        return None, None
+
+
+# Which e-way bill direction each check needs; a period without that data is reported as not tested.
+_NEEDS_OUT = {"#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8", "#9", "#17", "#18", "#23", "#25"}
+_NEEDS_IN = {"#10", "#11", "#12", "#13", "#26", "#28"}
+_NEEDS_BOTH = {"#15"}
+_NEEDS_EITHER = {"#16", "#27"}
+
+
+def _apply_coverage(R, out_ok, in_ok, month):
+    for i, f in enumerate(R):
+        missing = []
+        if not out_ok and (f.ref in _NEEDS_OUT or f.ref in _NEEDS_BOTH):
+            missing.append("out")
+        if not in_ok and (f.ref in _NEEDS_IN or f.ref in _NEEDS_BOTH):
+            missing.append("in")
+        if f.ref in _NEEDS_EITHER and not out_ok and not in_ok:
+            missing = ["out", "in"]
+        if missing:
+            have = "; ".join(f"{'outward' if d == 'out' else 'inward'} e-way bill file covers "
+                             f"{mpu.ewb_coverage_text(d)}" for d in missing)
+            R[i] = F(f.ref, f.title, SKIP,
+                     f"NOT TESTED: no e-way bill data for {month} ({have}). Missing data is not evidence that "
+                     f"goods did not move or that an e-way bill was not generated. Supply the e-way bill "
+                     f"export for this month and run again.")
+
+
+# ----------------------------------------------------------------------
 # THE 27 CHECKS
 # ----------------------------------------------------------------------
 def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_in_file_supplied=True,
@@ -1180,24 +1286,36 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
         # ordinary zero-tax stock-transfer movements that #3 already correctly treats as
         # expected -- same classification now drives both checks' severity consistently).
         cdnr_idx = {}
-        twob_lines = b2b.get("_lines") if b2b_available else None
+        twob_lines = (raw.FY_2B_LINES or b2b.get("_lines")) if b2b_available else None
         if twob_lines:
             # Narrowed to this month's own notes (by their own date) -- same quarter-vs-month
             # scoping mismatch as _own_month() documents for #10-#13 below applies here too
             # (out_by_doc is month-scoped; twob_lines['cdnr'] is quarter-wide for a quarterly
             # filer), and a VALUE-based match (state+taxable+tax, not invoice/note number) only
             # gets MORE collision-prone against a 3x-larger, quarter-wide candidate pool.
-            for c in [c for c in twob_lines["cdnr"] if _own_month(c.get("date")) == raw.PERIOD_LABEL]:
+            for c in [c for c in twob_lines["cdnr"] if _own_month(c.get("date")) in mpu.unit_months(raw.PERIOD_LABEL)]:
                 ct = c["igst"] + c["cgst"] + c["sgst"]
                 cdnr_idx.setdefault((state_code(c["gstin"]) or c["gstin"][:2],
                                      round(c["taxable"], 2), round(ct, 2)), []).append(c)
-        pur_return, taxed, zero = [], [], []
+        pur_return, taxed, zero, elsewhere = [], [], [], []
         for d in no_g1:
             t = sum(x["taxval"] for x in out_by_doc[d])
             a = sum(x["assess"] for x in out_by_doc[d])
             to = out_by_doc[d][0]["to_gstin"]
             if t <= TOL:
                 zero.append((d, to, round(a, 2), round(t, 2), "zero-tax movement (approval/stock-transfer)"))
+                continue
+            other = [h for h in (raw.FY_G1_INDEX or {}).get(str(d).strip().upper(), [])
+                     if h[1] == to or _close(h[2], a)]
+            if other:
+                elsewhere.append((d, to, round(a, 2), round(t, 2),
+                                  f"in GSTR-1 of {', '.join(sorted({h[0] for h in other}))} (not this month)"))
+                continue
+            doc_day = _as_day(out_by_doc[d][0].get("docdate"))
+            if doc_day and raw.FY_START_DATE and doc_day < raw.FY_START_DATE:
+                elsewhere.append((d, to, round(a, 2), round(t, 2),
+                                  f"document dated {doc_day:%d/%m/%Y}, before the period supplied -- that GSTR-1 "
+                                  f"is not in the input, so it cannot be checked"))
                 continue
             key = (state_code(to) or to[:2], round(a, 2), round(t, 2))
             match = cdnr_idx.get(key)
@@ -1217,12 +1335,13 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
         # similarly-shaped but near-IDENTICAL in content. Fixed at the source of the confusion:
         # #1's own detail table now shows the docs it's actually named for -- the MATCHED ones --
         # so #1 and #3 are complementary (matched vs unmatched), not duplicates.
-        sev1 = FLAG if taxed else (INFO if (pur_return or zero) else PASS)
+        sev1 = FLAG if taxed else (INFO if (pur_return or zero or elsewhere) else PASS)
         R.append(F("#1", "EWB-Out invoice present in GSTR-1", sev1,
                    f"{len(matched)}/{len(ewbset)} EWB-Out doc-numbers found in GSTR-1 "
                    f"(GSTR-1 invoices: {len(g1set)}). {len(no_g1)} EWB doc(s) not in GSTR-1: "
                    f"{len(taxed)} genuinely unexplained (tax-bearing, no GSTR-1 invoice, no 2B "
-                   f"credit-note match), {len(pur_return)} reconciled as purchase returns, "
+                   f"credit-note match), {len(elsewhere)} belonging to another month or an earlier year, "
+                   f"{len(pur_return)} reconciled as purchase returns, "
                    f"{len(zero)} zero-tax movements (expected). Detail below is the "
                    f"{len(matched)} MATCHED doc(s) this check is named for; see #3 for the "
                    f"unmatched ones. Note on 'EWB Tax (Rs)' showing 0 for many/most rows: that is "
@@ -1249,11 +1368,14 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
 
         # #3 EWB-Out exists but NO GSTR-1 -- same three buckets as before, now reusing the
         # classification computed above instead of recomputing it.
-        sev3 = FLAG if taxed else (INFO if (pur_return or zero) else PASS)
+        sev3 = FLAG if taxed else (INFO if (pur_return or zero or elsewhere) else PASS)
         detail3 = []
         if taxed:
             detail3.append(f"{len(taxed)} TAX-BEARING outward EWB(s) with NO GSTR-1 invoice AND no matching 2B "
                            "credit note -> goods moved with tax but not in GSTR-1; investigate. ")
+        if elsewhere:
+            detail3.append(f"{len(elsewhere)} outward EWB(s) belong to ANOTHER MONTH's GSTR-1 or to a document "
+                           "dated before the period supplied (see the note on each row) -- not counted as missing. ")
         if pur_return:
             detail3.append(f"{len(pur_return)} outward EWB(s) RECONCILED as PURCHASE RETURNS — each matches a "
                            "supplier credit note in GSTR-2B (GSTIN + taxable + tax), so the goods went back to the "
@@ -1266,7 +1388,7 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
         R.append(F("#3", "EWB-Out with NO matching GSTR-1 invoice", sev3, "".join(detail3),
                    [OUT_DETAIL_HDR] +
                    [_out_detail_row(d, out_by_doc, g1inv, einv, note)
-                    for (d, to, a, t, note) in (taxed + pur_return + zero)]))
+                    for (d, to, a, t, note) in (taxed + elsewhere + pur_return + zero)]))
 
         # #4 GSTR-1 inter-state >50k with NO EWB-Out.
         # NOT an automatic Rule 138 violation: EWB is required only if goods physically move.
@@ -1280,7 +1402,8 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
             pos_code = state_code(d["pos"]) or name_to_code(d["pos"])
             inter = pos_code and pos_code != own
             consign = d["taxable"] + d["igst"] + d["cgst"] + d["sgst"]
-            if inter and consign > EWB_THRESHOLD and no not in ewbset:
+            if inter and consign > EWB_THRESHOLD and no not in ewbset \
+                    and str(no).strip().upper() not in (raw.FY_EWB_OUT_DOCS or ()):
                 pfx = re.match(r"([A-Za-z]+)", no)
                 pfx = pfx.group(1) if pfx else ""
                 jobwork = pfx.upper() in ("JWI", "JW")
@@ -1296,7 +1419,9 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
                     "movement per invoice before treating as a violation; this is a review item, not a proven breach.")
                    if miss_ewb else "All inter-state >₹50k GSTR-1 invoices have an EWB.",
                    [("Invoice", "POS", "consignment ₹", "action")] + miss_ewb))
+        explained_docs = {row[0] for row in elsewhere}
     else:
+        explained_docs = set()
         # SKIP findings for #1/#3/#4 already appended above; ewbset must still exist
         # (as an empty set) for later sections (#5-9, #15-18) that reference it.
         ewbset = set()
@@ -1312,7 +1437,8 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
         # comparing the FULL ewbset against einvset fired every month regardless of whether the
         # genuinely taxable EWBs matched. Scoped to tax-bearing docs only, mirroring #1/#3's own
         # zero-tax exclusion.
-        ewbset_taxbearing = {d for d in ewbset if sum(x["taxval"] for x in out_by_doc.get(d, [])) > TOL}
+        ewbset_taxbearing = {d for d in ewbset if sum(x["taxval"] for x in out_by_doc.get(d, [])) > TOL
+                             and d not in explained_docs}
         # #5 match. RENAMED (same reasoning as #1's own title fix above): the detail table
         # here has always been the GAP list -- ewbset_taxbearing - einvset, i.e. the docs with
         # NO e-invoice match -- but the title read as if it listed the matched ones, and
@@ -1417,6 +1543,8 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
     if not ewb_in_file_supplied:
         pass  # SKIP findings for #10/#12/#13 already appended at top; #11 handled just below.
     elif twob_lines:
+        # Candidates are every 2B row of the year: a supplier may file in a later month than the goods moved.
+        fy_lines = raw.FY_2B_LINES or twob_lines
         # ---- LINE-LEVEL (2B Excel invoice list available) ----
         # NARROWED to this calendar month's own invoices/notes (by their own date) --
         # twob_lines['b2b']/['cdnr'] are quarter-wide for a quarterly GSTR-2B filer; see
@@ -1424,77 +1552,39 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
         # quarter, granularity (checks #10-#13 below). Other B2B/CDNR consumers (e.g. the
         # ITC-availability summary) are untouched -- they read `b2b`/`twob_lines` directly,
         # not this narrowed `b2b_inv`.
-        this_month = raw.PERIOD_LABEL
-        b2b_inv = [x for x in twob_lines["b2b"] if _own_month(x.get("date")) == this_month]
-        cdnr_inv = [c for c in twob_lines.get("cdnr", []) if _own_month(c.get("date")) == this_month]
-        def nkey(g, n): return (str(g).strip().upper(), str(n).strip().upper())
-        # primary index: (supplier, invoice-no).  value index: (supplier_state, taxable, tax)
-        b2b_map, b2b_val = {}, {}
-        for x in b2b_inv:
-            b2b_map.setdefault(nkey(x["gstin"], x["invno"]), []).append(x)
-            vk = (str(x["gstin"]).strip().upper(), round(x["taxable"], 2),
-                  round(x["igst"]+x["cgst"]+x["sgst"], 2))
-            b2b_val.setdefault(vk, []).append(x)
-        # NEW (Bug 3, point 4): a supplier CREDIT/DEBIT NOTE against the original invoice is
-        # also a legitimate match for an inward movement -- e.g. goods physically moving back
-        # under a note reference rather than the original invoice number. Indexed the same way
-        # as b2b_map, by (supplier_gstin, note_number).
-        cdnr_map = {}
-        for c in cdnr_inv:
-            cdnr_map.setdefault(nkey(c["gstin"], c["note"]), []).append(c)
+        this_months = mpu.unit_months(raw.PERIOD_LABEL)
+        b2b_inv = [x for x in fy_lines["b2b"] if _own_month(x.get("date")) in this_months]
+        matcher = InwardMatcher(fy_lines["b2b"], fy_lines.get("cdnr", []))
+        b2b_map = {}
+        for x in fy_lines["b2b"]:
+            b2b_map.setdefault(_nkey(x["gstin"], x["invno"]), []).append(x)
         ewbin_map = {}
         for e in ewb_in:
-            ewbin_map.setdefault(nkey(e["from_gstin"], e["docno"]), []).append(e)
+            ewbin_map.setdefault(_nkey(e["from_gstin"], e["docno"]), []).append(e)
 
-        def matches_2b(k):
-            """('invoice-no'|'cdnr'|'value'|None, matched_rows). Invoice-number and CDNR-note
-            matches are both EXACT-key matches (either is a genuine, no-ambiguity resolution);
-            the value fallback is NOT -- see the point-4/point-2 note below on why it's kept
-            structurally separate rather than folded into the same bucket."""
-            if k in b2b_map:
-                return ("invoice-no", b2b_map[k])
-            if k in cdnr_map:
-                return ("cdnr", cdnr_map[k])
-            es = ewbin_map[k]
-            ea = round(sum(x["assess"] for x in es), 2); et = round(sum(x["taxval"] for x in es), 2)
-            vk = (k[0], ea, et)
-            if vk in b2b_val:
-                return ("value", b2b_val[vk])
-            return (None, None)
-
-        # BUG FIX (Bug 3, points 2-3): the supplier+value fallback used to be silently counted
-        # as an equal-weight "matched" result alongside exact invoice-number matches, AND
-        # zero-tax inward movements (delivery challans / stock transfers -- the SAME pattern #3
-        # already excludes on the outward side) were never excluded from the "chase supplier"
-        # count. Now: exact (invoice-no or CDNR-note) matches are the only ones counted as
-        # genuinely resolved; value-only matches are their OWN "possible match, verify manually"
-        # bucket, never silently folded in; zero-tax movements are excluded from #12 entirely,
-        # mirroring #3.
-        matched_exact, matched_value, by_value = {}, {}, 0
-        for k in ewbin_map:
-            how, hit = matches_2b(k)
-            if how in ("invoice-no", "cdnr"):
+        matched_exact, matched_value = {}, {}
+        for k, es in ewbin_map.items():
+            how, hit = matcher.match(k, es)
+            if how in ("invoice-no", "cdnr", "serial"):
                 matched_exact[k] = (how, hit)
             elif how == "value":
                 matched_value[k] = (how, hit)
-                by_value += 1
-        matched_in = {**matched_exact, **matched_value}   # kept for #11's value-match reuse below
+        n_by = {h: sum(1 for how, _ in matched_exact.values() if how == h) for h in ("invoice-no", "cdnr", "serial")}
 
         # #10 invoice matching
         R.append(F("#10", "EWB-In invoice matched to GSTR-2B (no. or value)",
-                   PASS if matched_exact else (REVW if matched_value else REVW),
-                   f"{len(matched_exact)} of {len(ewbin_map)} inward-EWB documents matched a 2B "
-                   f"invoice or credit/debit note EXACTLY (by invoice number or note number). "
-                   f"{len(matched_value)} more matched ONLY by supplier+value (invoice-number "
-                   f"format differed) -- these are a SEPARATE 'possible match, verify manually' "
-                   f"bucket, not counted as a clean match; see #12 for exactly which. 2B B2B "
-                   f"invoices: {len(b2b_map)}.",
-                   []))
+                   PASS if matched_exact else REVW,
+                   f"{len(matched_exact)} of {len(ewbin_map)} inward-EWB documents matched a GSTR-2B document: "
+                   f"{n_by['invoice-no']} by invoice number, {n_by['cdnr']} by credit/debit note number, "
+                   f"{n_by['serial']} by supplier + running serial number + same date + value within 1% (the "
+                   f"e-way bill carries a shorter form of the number, e.g. '10' for 'ABC/2023-24/10'). "
+                   f"{len(matched_value)} more have only a similar value from the same supplier within 3 days "
+                   f"-- a possible match to verify by hand.", []))
 
-        # #11 value match on matched-by-number set (value-matched are equal by construction)
+        # #11 value match
         vmism = []
         for k, (how, hit) in matched_exact.items():
-            if how != "invoice-no":
+            if how == "cdnr":
                 continue
             ea = sum(x["assess"] for x in ewbin_map[k]); ba = sum(x["taxable"] for x in hit)
             if _val_mismatch(ea, ba):
@@ -1503,80 +1593,81 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
                    PASS if not vmism else REVW,
                    f"{len(vmism)} matched invoice(s) with >1% taxable gap (under/over-invoicing signal). "
                    "EWB assessable can differ from 2B taxable for freight/discount; review." if vmism
-                   else "All number-matched inward-EWB/2B invoices agree on value within tolerance.",
+                   else "All matched inward-EWB/2B invoices agree on value within tolerance.",
                    [("Invoice", "Supplier", "EWB assess", "2B taxable", "diff")] + vmism))
 
-        # #12 EWB-In with NO 2B match by exact key (neither invoice-no nor CDNR-note) --
-        # value-only matches are reported as their OWN "possible match" bucket (point 2), and
-        # zero-tax movements are excluded entirely (point 3, mirrors #3's outward treatment).
-        # A fourth check, BEFORE calling anything a genuine gap: is this supplier's invoice
-        # sitting in a DIFFERENT month's 2B (late filing) rather than genuinely absent all year?
-        # Confirmed real against this taxpayer's data -- treating same-month-only absence as a
-        # gap was flagging ordinary filing-timing differences as "supplier hasn't filed".
-        no_exact = sorted(k for k in ewbin_map if k not in matched_exact)
-        zero12, possible12, timing12, only_ewb = [], [], [], []
-        fy_index = getattr(raw, "FY_2B_INVOICE_INDEX", None) or {}
-        for k in no_exact:
-            t = sum(x["taxval"] for x in ewbin_map[k])
-            a = sum(x["assess"] for x in ewbin_map[k])
-            if t <= TOL:
-                zero12.append((k[1], k[0], round(a, 2), round(t, 2)))
+        # #12 EWB-In with no GSTR-2B document anywhere in the year
+        zero12, possible12, prior12, only_ewb = [], [], [], []
+        for k in sorted(ewbin_map):
+            if k in matched_exact:
                 continue
-            if k in matched_value:
-                possible12.append((k[1], k[0], round(a, 2), round(t, 2)))
-                continue
-            fy_hits = fy_index.get(k)
-            if fy_hits:
-                other_months = sorted({m for m, _ in fy_hits})
-                timing12.append((k[1], k[0], round(a, 2), round(t, 2),
-                                 f"filed in 2B for {', '.join(other_months)} (not this EWB's own month)"))
-                continue
-            only_ewb.append(k)
+            if sum(x["taxval"] for x in ewbin_map[k]) <= TOL:
+                zero12.append(k)
+            elif k in matched_value:
+                possible12.append(k)
+            elif (raw.FY_START_DATE and _as_day(ewbin_map[k][0].get("docdate"))
+                  and _as_day(ewbin_map[k][0].get("docdate")) < raw.FY_START_DATE):
+                prior12.append(k)
+            else:
+                only_ewb.append(k)
+        timing12 = [k for k, (how, hit) in matched_exact.items()
+                    if hit[0].get("_stmt") and hit[0]["_stmt"] not in this_months]
         R.append(F("#12", "EWB-In with NO matching GSTR-2B invoice",
-                   FLAG if only_ewb else (INFO if (zero12 or possible12 or timing12) else PASS),
-                   f"{len(only_ewb)} TAX-BEARING inward EWB(s) with NO 2B match ANYWHERE in the FY "
-                   f"(not this month, not any other month, not by number, not by supplier+value) -> "
-                   f"supplier hasn't filed at all; ITC not yet available -- chase these suppliers. "
-                   f"{len(timing12)} more matched a 2B invoice in a DIFFERENT month (ordinary filing-"
-                   f"timing difference, not a gap). {len(possible12)} matched ONLY by supplier+value "
-                   f"in this same month -- verify manually. {len(zero12)} zero-tax movement(s) "
-                   f"excluded (mirrors #3's outward treatment). Full EWB record for each below "
-                   f"(no matching 2B invoice, so all 2B-side columns are blank).",
-                   [IN_DETAIL_HDR] +
-                   [_in_detail_row_from_ewb(k, ewbin_map, b2b_map, "no 2B match anywhere in FY")
-                    for k in only_ewb]))
+                   FLAG if only_ewb else (INFO if (zero12 or possible12 or prior12) else PASS),
+                   f"{len(only_ewb)} tax-bearing inward EWB document(s) with no GSTR-2B match anywhere in the "
+                   f"supplied 2B (not by number, serial, date or value) -- check whether the supplier has "
+                   f"reported them. {len(possible12)} have only a similar value (verify by hand). "
+                   f"{len(prior12)} are dated before the period supplied. {len(zero12)} zero-tax movement(s) "
+                   f"excluded. {len(timing12)} matched documents appear in a different month's 2B (filing "
+                   f"timing, not a gap). Rows below: unmatched first, then possible matches.",
+                   [IN_DETAIL_HDR]
+                   + [_in_detail_row_from_ewb(k, ewbin_map, b2b_map, "no 2B match found") for k in only_ewb]
+                   + [_in_detail_row_from_ewb(k, ewbin_map, b2b_map,
+                                              "possible match by value: 2B no. "
+                                              + str(matched_value[k][1][0].get("invno", ""))) for k in possible12]))
 
-        # #13 2B invoice >50k inter-state with NO inward EWB
+        # #13 2B invoice > Rs 50k inter-state with no inward EWB anywhere in the supplied file
         own = SELF_GSTIN[:2]
-        matched_2b_ids = set()
-        for k, (how, hit) in matched_in.items():
-            for x in hit:
-                matched_2b_ids.add((x["gstin"].upper(), x["invno"].upper()))
-        only_2b = []
+        all_in = raw.FY_EWB_IN if raw.FY_EWB_IN is not None else ewb_in
+        all_map = {}
+        for e in all_in:
+            all_map.setdefault(_nkey(e["from_gstin"], e["docno"]), []).append(e)
+        covered_ids = set()
+        for k, es in all_map.items():
+            how, hit = matcher.match(k, es)
+            for x in (hit or []):
+                if how != "cdnr":
+                    covered_ids.add((x["gstin"].upper(), x["invno"].upper(), x.get("date")))
+        movers = {k[0] for k in all_map}
         seen2b = {}
         for x in b2b_inv:
-            seen2b.setdefault((x["gstin"].upper(), x["invno"].upper()), []).append(x)
-        for key, xs in seen2b.items():
-            if key in matched_2b_ids:
+            seen2b.setdefault((x["gstin"].upper(), x["invno"].upper(), x.get("date")), []).append(x)
+        missing13, unknown13 = [], []
+        for key, xs in sorted(seen2b.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+            if key in covered_ids:
                 continue
             sup_state = state_code(xs[0]["gstin"])
-            taxable = sum(x["taxable"] for x in xs)
-            consign = taxable + sum(x["igst"]+x["cgst"]+x["sgst"] for x in xs)
-            inter = sup_state and sup_state != own
-            if inter and consign > EWB_THRESHOLD:
-                only_2b.append((key, round(consign, 2)))
-        raw13 = [dict(invno=k[1], gstin=k[0], consignment=c,
-                      supplier=seen2b[k][0].get("supplier", ""))
-                 for k, c in only_2b]
-        R.append(F("#13", "GSTR-2B inter-state >₹50k with NO inward EWB",
-                   PASS if not only_2b else REVW,
-                   f"{len(only_2b)} inter-state 2B invoice(s) >₹50k with no matching inward EWB -> supplier "
-                   "may not have generated an EWB (their Rule 138 issue) or goods moved on a challan. Verify; "
-                   "affects your defensibility if questioned." if only_2b
-                   else "All inter-state >₹50k 2B invoices have a matching inward EWB. Full invoice detail "
-                   "for each 2B line below.",
-                   [IN_DETAIL_HDR] +
-                   [_in_detail_row_from_2b(seen2b[k], c, "no matching inward EWB") for k, c in only_2b],
+            consign = sum(x["taxable"] + x["igst"] + x["cgst"] + x["sgst"] for x in xs)
+            if sup_state and sup_state != own and consign > EWB_THRESHOLD:
+                (missing13 if key[0] in movers else unknown13).append((key, round(consign, 2)))
+        raw13 = [dict(invno=k[1], gstin=k[0], consignment=c, supplier=seen2b[k][0].get("supplier", ""))
+                 for k, c in missing13]
+        text13 = []
+        if missing13:
+            text13.append(f"{len(missing13)} inter-state 2B invoice(s) >\u20b950k have no inward EWB although the "
+                          "same supplier raises e-way bills to you -> verify how these goods moved. ")
+        if unknown13:
+            text13.append(f"{len(unknown13)} further invoice(s) are from suppliers with NO inward e-way bill at all "
+                          "in the supplied file. These may be services (no e-way bill needed); GSTR-2B carries no "
+                          "HSN/SAC to tell, so they are listed for information only. ")
+        R.append(F("#13", "GSTR-2B inter-state >\u20b950k with NO inward EWB",
+                   REVW if missing13 else (INFO if unknown13 else PASS),
+                   "".join(text13) or "Every inter-state >\u20b950k 2B invoice dated in this period has a matching "
+                   "inward EWB.",
+                   [IN_DETAIL_HDR]
+                   + [_in_detail_row_from_2b(seen2b[k], c, "no matching inward EWB") for k, c in missing13]
+                   + [_in_detail_row_from_2b(seen2b[k], c, "supplier has no e-way bill at all (service?)")
+                      for k, c in unknown13],
                    raw=raw13))
 
         # #28 NEW CHECK (per explicit request): the inward mirror of #5's "EWB doc NOT in
@@ -1695,7 +1786,8 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
         raw17 = []
         allinv = (set(g1inv) | set(einv) | ewbset_taxbearing) - {"None", ""}
         for no in sorted(allinv):
-            in_g1 = no in g1inv; in_ei = no in einv; in_ew = no in ewbset_taxbearing
+            in_g1 = no in g1inv; in_ei = no in einv
+            in_ew = no in ewbset_taxbearing or str(no).strip().upper() in (raw.FY_EWB_OUT_DOCS or ())
             if not (in_g1 and in_ei and in_ew):
                 tri.append((no, "Y" if in_g1 else "-", "Y" if in_ei else "-", "Y" if in_ew else "-"))
                 val = g1inv.get(no, {}).get("taxable") if no in g1inv else (
@@ -1783,7 +1875,8 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
 
     # #26 inward EWB value / 2B taxable value (Excel) or ITC tax (PDF fallback)
     if twob_lines:
-        b2b_taxable = sum(x["taxable"] for x in twob_lines["b2b"])
+        b2b_taxable = sum(x["taxable"] for x in (raw.FY_2B_LINES or twob_lines)["b2b"]
+                          if not raw.FY_2B_LINES or _own_month(x.get("date")) in mpu.unit_months(raw.PERIOD_LABEL))
         ratio26 = ewb_in_assess / b2b_taxable if b2b_taxable else 0
         R.append(F("#26", "Ratio: EWB-In assessable / 2B B2B taxable", INFO,
                    f"EWB-In assessable {ewb_in_assess:,.2f} / 2B B2B taxable {b2b_taxable:,.2f} = {ratio26:.2f}. "
@@ -1835,6 +1928,8 @@ def run(ewb_out, ewb_in, g1inv, einv, g3b, b2b, ewb_out_file_supplied=True, ewb_
                [("Vehicle", "From", "To", "#trips")] + rep[:30],
                raw=raw27))
 
+    _apply_coverage(R, not ewb_out_file_supplied or mpu.ewb_covered("out", raw.PERIOD_LABEL),
+                    not ewb_in_file_supplied or mpu.ewb_covered("in", raw.PERIOD_LABEL), raw.PERIOD_LABEL)
     R.sort(key=lambda x: (SEV_ORDER[x.sev], x.ref))
     return R
 

@@ -78,6 +78,14 @@ FY_2B_INVOICE_INDEX = {}   # {(supplier_gstin, invoice_or_note_no): [(month, row
                             # a genuine "supplier never filed" gap from an ordinary cross-month
                             # filing-timing difference (Bug 3 fix).
 
+# FY-wide indexes for e-way bill matching, set (or reset) by master_build.py on every run. None / empty
+# means "not built" and the monthly checks fall back to the month's own data.
+FY_2B_LINES = None          # {"b2b": [row], "cdnr": [row]} - every 2B row once, with row["_stmt"] = statement month
+FY_EWB_IN = None            # every inward e-way bill row supplied
+FY_EWB_OUT_DOCS = None      # set of document numbers on any outward e-way bill supplied
+FY_G1_INDEX = None          # {invoice no (upper): [(month, recipient GSTIN, taxable)]}
+FY_START_DATE = None        # first day of the earliest month covered
+
 # Filing dates for analysis checks #8 (IRN-lag) and #10 (GSTR-1 vs 3B filing gap).
 # Auto-extracted from the ARN date inside the files by the unified tool;
 # leave None here (do NOT hardcode).
@@ -1889,6 +1897,11 @@ def parse_2b_excel(path, month):
         import gstr2b_adapter
         return gstr2b_adapter.parse_month(path, month)
     d = _load_2b_file_data(path)
+    if d["b2b_all_rows"] is not None and any(
+            mpu.is_marker_row(r) and len(mpu.parse_marker_text(str(r[0]))[2]) > 1 for r in d["b2b_all_rows"]):
+        # Quarterly statement: only the canonical route can place each row in a single month.
+        import gstr2b_adapter
+        return gstr2b_adapter.parse_month(path, month)
 
     # ---------- Summary (Table 3), quarter-block-scoped ----------
     if d["itc_rows"] is None:

@@ -37,10 +37,12 @@ _MAPPING_FILE = os.path.join(_HERE, "gstr2b_mapping.json")
 
 B2B_COLS = ["period", "months_covered", "block_no", "gstin", "supplier", "invno", "invtype", "date", "invval",
             "pos", "rcm", "rate", "taxable", "igst", "cgst", "sgst", "cess", "itc_avail", "itc_avail_reason",
-            "einv_source", "irn", "filed_period", "src_sheet", "src_row", "row_shift", "arith_check", "extra"]
+            "einv_source", "irn", "filed_period", "src_sheet", "src_row", "row_shift", "arith_check", "extra",
+            "filing_date"]
 CDNR_COLS = ["period", "months_covered", "block_no", "gstin", "supplier", "note", "ntype", "supplytype", "date",
              "noteval", "pos", "rate", "taxable", "igst", "cgst", "sgst", "cess", "itc_avail", "itc_avail_reason",
-             "einv_source", "irn", "filed_period", "src_sheet", "src_row", "row_shift", "arith_check", "extra"]
+             "einv_source", "irn", "filed_period", "src_sheet", "src_row", "row_shift", "arith_check", "extra",
+             "filing_date"]
 B2BA_COLS = ["period", "orig_invno", "orig_date", "gstin", "supplier", "invno", "invtype", "date", "invval", "pos",
              "rcm", "rate", "taxable", "igst", "cgst", "sgst", "cess", "itc_avail", "itc_avail_reason",
              "src_sheet", "src_row", "extra"]
@@ -374,6 +376,13 @@ def _build_lines(ctx, wb, sheet_key, path, implicit_labels):
             row["einv_source"] = g("source", shifted=True) if c["source"] is not None else ""
             row["irn"] = g("irn", shifted=True) if c["irn"] is not None else ""
             row["filed_period"] = filed_period
+            fcol = c.get("filing_date")
+            fv = r[fcol + shift] if (fcol is not None and 0 <= fcol + shift < len(r)) else None
+            if _parse_date(fv) is None and is_cdnr and fcol is not None:
+                # some CDNR rows are shifted by one even though the other columns line up
+                fv = next((r[k] for k in (fcol - 1, fcol + 1) if 0 <= k < len(r) and _parse_date(r[k])
+                           and k != date_col), fv)
+            row["filing_date"] = _parse_date(fv)
             row["src_sheet"] = raw_sheet
             row["src_row"] = ridx + 1
             row["row_shift"] = shift
@@ -570,6 +579,13 @@ def _build_itc(ctx, wb, implicit=None):
     for m in months:
         start, end, gi, gc = mpu.find_block_and_index_for_month(rows, m)
         s = pr._summary_from_block(rows[start:end], group_index=gi, group_count=gc)
+        if not any(v for k, v in s.items() if k != "_qtr_total_mismatch"):
+            # A re-merged workbook can carry an empty banner block in front of the real one.
+            for s2, e2 in mpu.find_blocks_for_month(rows, m)[1:]:
+                alt = pr._summary_from_block(rows[s2:e2], group_index=gi, group_count=gc)
+                if any(v for k, v in alt.items() if k != "_qtr_total_mismatch"):
+                    s = alt
+                    break
         out.append(dict(period=m, months_covered=m,
                         all_other_igst=s["ITC_all_other_IGST"], all_other_cgst=s["ITC_all_other_CGST"],
                         all_other_sgst=s["ITC_all_other_SGST"], all_other_cess=s["ITC_all_other_CESS"],
@@ -743,6 +759,122 @@ def clear_cache():
     _SRC.clear()
 
 
+# ----------------------------------------------------------------------------------------
+# quarterly statement -> one month per row
+# ----------------------------------------------------------------------------------------
+_MONTHLY_CUTOFF = 11      # GSTR-1 filed up to the 11th of the next month falls in the month's 2B
+_QRMP_CUTOFF = 13         # IFF / quarterly GSTR-1 (QRMP suppliers): up to the 13th
+
+
+def _month_ord(label):
+    return (2000 + int(label[-2:])) * 12 + _MONTH_ABBR.index(label[:3])
+
+
+def _as_date(v):
+    if isinstance(v, _dt.datetime):
+        return v.date()
+    if isinstance(v, _dt.date):
+        return v
+    return _parse_date(v)
+
+
+def allocate_months(data):
+    """Give every B2B / CDNR row exactly ONE statement month.
+
+    A quarterly GSTR-2B puts three months under one banner. Serving that whole block to each of its
+    three months counts every invoice three times as soon as anything adds the months together, so
+    each row is placed in one month of its block:
+      1. by the supplier's filing date (the portal's own cut-off: 11th of the following month, or the
+         13th for a supplier that has never filed later than the 13th, i.e. IFF / QRMP);
+      2. without a filing date, by the row's filing-period tag; without that, by its document date.
+    Filings on the 12th/13th are ambiguous, so they are moved to the neighbouring month when that
+    brings the month's total closer to the file's own 'ITC Available' figures.
+    Returns {id(row): month}."""
+    rows = [("b2b", r) for r in data["b2b"]] + [("cdnr", r) for r in data["cdnr"]]
+    last_day = {}
+    for _, r in rows:
+        d = _as_date(r.get("filing_date"))
+        if d:
+            last_day[r["gstin"]] = max(last_day.get(r["gstin"], 0), d.day)
+    out, movable = {}, {}
+    for kind, r in rows:
+        months = [m for m in str(r["months_covered"] or "").split(";") if m]
+        if len(months) <= 1:
+            out[id(r)] = months[0] if months else r["period"]
+            continue
+        lo, hi = _month_ord(months[0]), _month_ord(months[-1])
+
+        def clamp(o):
+            return months[min(max(o, lo), hi) - lo]
+        d = _as_date(r.get("filing_date"))
+        if d:
+            cut = _MONTHLY_CUTOFF if last_day.get(r["gstin"], 0) > _QRMP_CUTOFF else _QRMP_CUTOFF
+            o = d.year * 12 + d.month - 1
+            out[id(r)] = clamp(o - 1 if d.day <= cut else o)
+            if _MONTHLY_CUTOFF < d.day <= _QRMP_CUTOFF and clamp(o - 1) != clamp(o):
+                movable.setdefault((r["gstin"], d, clamp(o - 1), clamp(o)), []).append((kind, r))
+        else:
+            tag = r.get("filed_period")
+            dd = _as_date(r.get("date"))
+            if tag:
+                out[id(r)] = clamp(_month_ord(tag))
+            elif dd:
+                out[id(r)] = clamp(dd.year * 12 + dd.month - 1)
+            else:
+                out[id(r)] = months[0]
+    _fit_to_summary(data, out, rows, movable)
+    return out
+
+
+def _fit_to_summary(data, out, rows, movable):
+    itc = {r["period"]: r for r in data.get("itc") or []}
+    if not itc or not movable:
+        return
+
+    def bucket(kind, r):
+        """('all_other'|'rcm', tax) for a row that the summary counts as available ITC, else None."""
+        if str(r.get("itc_avail") or "").strip().upper() != "YES":
+            return None
+        if kind == "cdnr" and not str(r.get("ntype") or "").strip().upper().startswith("D"):
+            return None
+        key = "rcm" if str(r.get("rcm") or "").strip().upper().startswith("Y") else "all_other"
+        return key, sum(_f(r[f]) for f in ("igst", "cgst", "sgst", "cess"))
+
+    diff = {}        # (month, key) -> computed minus summary
+    for m, s in itc.items():
+        for key in ("all_other", "rcm"):
+            diff[(m, key)] = -sum(_f(s[f"{key}_{h}"]) for h in ("igst", "cgst", "sgst", "cess"))
+    for kind, r in rows:
+        b = bucket(kind, r)
+        if b and (out[id(r)], b[0]) in diff:
+            diff[(out[id(r)], b[0])] += b[1]
+    for _ in range(3):
+        changed = False
+        for group in sorted(movable, key=lambda g: (str(g[0]), g[1])):
+            _, _, first, second = group
+            members = movable[group]
+            here = out[id(members[0][1])]
+            there = second if here == first else first
+            amt = {}
+            for kind, r in members:
+                b = bucket(kind, r)
+                if b:
+                    amt[b[0]] = amt.get(b[0], 0.0) + b[1]
+            if not amt or any((m, k) not in diff for m in (here, there) for k in amt):
+                continue
+            before = sum(abs(diff[(here, k)]) + abs(diff[(there, k)]) for k in amt)
+            after = sum(abs(diff[(here, k)] - v) + abs(diff[(there, k)] + v) for k, v in amt.items())
+            if after < before - 1.0:
+                for k, v in amt.items():
+                    diff[(here, k)] -= v
+                    diff[(there, k)] += v
+                for _, r in members:
+                    out[id(r)] = there
+                changed = True
+        if not changed:
+            break
+
+
 def _index(data):
     meta = dict(data["meta"])
     months = {m for m in str(meta.get("months_present") or "").split(";") if m}
@@ -751,7 +883,7 @@ def _index(data):
     sup_note = {(r["gstin"] or "", str(r["orig_note"] or "").strip().upper())
                 for r in data["cdnra"] if r["gstin"] and r["orig_note"]}
     return dict(meta=meta, months=months, sup_inv=sup_inv, sup_note=sup_note,
-                itc={r["period"]: r for r in data["itc"]})
+                itc={r["period"]: r for r in data["itc"]}, alloc=allocate_months(data))
 
 
 def _s(v):
@@ -811,9 +943,9 @@ _NO_SUMMARY_REASON = ("'ITC Available' sheet not present in this GSTR-2B export 
 
 
 def parse_month(path, month):
-    """Drop-in replacement for gst_parsers_returns.parse_2b_excel(path, month). For a quarter's anchor label
-    (mpu.unit_months) the ITC summary is the SUM of the quarter's months and the invoice / note rows those of
-    all its months."""
+    """Drop-in replacement for gst_parsers_returns.parse_2b_excel(path, month). Every invoice / note row is
+    returned for exactly ONE month (see allocate_months), so adding months together never double counts. For a
+    quarter's anchor label (mpu.unit_months) the ITC summary and the rows are those of all its months."""
     data = get_data(path)
     ix = data["_index"]
     unit = mpu.unit_months(month)
@@ -847,8 +979,9 @@ def parse_month(path, month):
             CN_IGST=tot("cn_igst"), CN_CGST=tot("cn_cgst"), CN_SGST=tot("cn_sgst"),
             CN_CESS=tot("cn_cess"), _qtr_total_mismatch=next((r["qtr_total_mismatch"] for r in rows_u if r["qtr_total_mismatch"]), None))
     b2b = []
+    alloc = ix["alloc"]
     for r in data["b2b"]:
-        if not any(um in str(r["months_covered"]).split(";") for um in unit):
+        if alloc[id(r)] not in unit:
             continue
         if (_s(r["gstin"]), _s(r["invno"]).strip().upper()) in ix["sup_inv"]:
             continue
@@ -856,7 +989,7 @@ def parse_month(path, month):
     b2b.extend(_b2ba_dict(r) for r in data["b2ba"] if r["period"] in unit)
     cdnr, skipped = [], 0
     for r in data["cdnr"]:
-        if not any(um in str(r["months_covered"]).split(";") for um in unit):
+        if alloc[id(r)] not in unit:
             continue
         if not r["filed_period"]:
             skipped += 1

@@ -128,26 +128,21 @@ def detect_header_rows(ws, default=6, max_scan_row=10):
 
 
 def read_meta(wb, path):
+    # Banner rows exist only in a workbook this tool already merged. That check comes FIRST: such a
+    # file also carries the first period's 'Read me', and trusting it re-stamped the whole year as
+    # that one period, leaving an empty block in front of it (its ITC summary then read as zero).
+    merged = banner_periods(wb)
+    if merged:
+        return {"premerged": True, "periods": merged}
+
     if "Read me" in wb.sheetnames:
         return robust_read_meta(wb["Read me"], FIXED_CELLS, LABEL_FALLBACKS, path, VALIDATORS)
 
     # No Read me sheet. Period source, in order of trust:
-    #   1. the portal-format filename,
-    #   2. the 'Financial Year | Tax Period | Date of Generation' banner rows INSIDE the
-    #      workbook (present in anything this tool already merged),
-    # and never a guess from invoice dates.
+    #   the portal-format filename -- never a guess from invoice dates.
     meta = meta_from_filename(path)
     if meta is not None:
         return meta
-
-    periods = banner_periods(wb)
-    if len(periods) == 1:
-        (fy, tp, gen), = periods.keys()
-        print(f"  [info] {path}: no 'Read me' sheet and the filename is not in portal format -")
-        print(f"         Tax Period/FY taken from the in-sheet banner ({tp}, FY {fy}); GSTIN unknown.")
-        return {"fy": fy, "tax_period": tp, "gstin": "N/A", "legal_name": None, "generated_on": gen}
-    if len(periods) > 1:
-        return {"premerged": True, "periods": periods}
 
     print(f"\n[SKIP] {path}")
     print("  No 'Read me' sheet, the filename doesn't match")

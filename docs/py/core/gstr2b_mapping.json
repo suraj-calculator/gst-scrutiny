@@ -90,6 +90,12 @@
           ],
           "required": true
         },
+        "filing_date": {
+          "contains": [
+            "filingdate"
+          ],
+          "label": "GSTR-1/1A/IFF/GSTR-5 Filing Date"
+        },
         "period": {
           "contains": [
             "period"
@@ -206,6 +212,12 @@
             "Cess"
           ],
           "required": true
+        },
+        "filing_date": {
+          "contains": [
+            "filingdate"
+          ],
+          "label": "GSTR-1/1A/IFF/GSTR-5 Filing Date"
         },
         "period": {
           "contains": [
