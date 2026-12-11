@@ -2923,6 +2923,26 @@ def main(folder="."):
     write_cancelled_einvoices(wb.create_sheet("Cancelled E-Invoices"), all_cancelled, cancel_findings,
                                einv_cancel_col_found_any)
 
+    # ---- NEW: GST Prime e-invoice vs the other inputs (additive -- two new sheets only; every existing
+    # sheet and calculation above is untouched). Runs only when GST Prime files were supplied. A failure is
+    # reported ON the sheet and in the log, never silently ignored. ----
+    if res.get("prime_b2b_files") or res.get("prime_cdn_files"):
+        try:
+            import einv_prime_compare as pcmp
+            print("  " + pcmp.build(wb, dict(
+                months=months_covered, g1_map=res["gstr1_month_map"], bo_map=res["einv_month_map"],
+                ewb_out_rows=ewb_out_rows, b2b_paths=res.get("prime_b2b_files"),
+                cdn_paths=res.get("prime_cdn_files"), self_gstin=res["self_gstin"])))
+        except Exception as ex:
+            for _n in ("Prime E-Inv Recon", "Prime E-Inv Data Log"):
+                if _n in wb.sheetnames:
+                    del wb[_n]
+            _wsp = wb.create_sheet("Prime E-Inv Recon")
+            _wsp.cell(1, 1, "GST PRIME E-INVOICE vs OTHER INPUT FILES").font = TITLEF
+            _wsp.cell(3, 1, f"NOT BUILT -- an error stopped this sheet: {ex!r}. Further investigation required; "
+                            f"every other sheet in this workbook is unaffected.").font = Font(bold=True, color="9C0006")
+            print(f"  GST Prime comparison FAILED: {ex!r}")
+
     # ---- NEW: annual-detail sheets (this session's dedup/annual-detail prompt) -- additive
     # only, every existing per-month sheet above is completely unchanged. ----
     write_ewb_pattern_annual(wb.create_sheet("EWB Pattern - Annual"), month_results, hsn_findings)

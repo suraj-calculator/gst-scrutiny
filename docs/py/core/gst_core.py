@@ -1005,11 +1005,29 @@ def classify_folder(folder="."):
     r2a_files = []
     blocked_itc_master_files = []
     machinery_hsn_master_files = []
+    prime_b2b_files, prime_cdn_files, prime_raw_files = [], [], []     # GST Prime e-invoice (einv_prime_adapter.py)
 
     for f in xlsx:
         sn = set(_sheetnames(f))
         if not sn:
             continue
+        # GST Prime e-invoice: a canonical workbook (META + FILES + PRIME_B2B/PRIME_CDN) or a raw single-sheet
+        # 'GST-Prime: FORM GST-R1' export. Recognised first; neither shape matches any other source below.
+        if "META" in sn and "FILES" in sn and ("PRIME_B2B" in sn or "PRIME_CDN" in sn):
+            try:
+                import einv_prime_adapter
+                _pk = einv_prime_adapter.canonical_kind(f)
+                if _pk:
+                    (prime_b2b_files if _pk == "b2b" else prime_cdn_files).append(f); continue
+            except ImportError:
+                pass
+        if len(sn) == 1:
+            try:
+                import einv_prime_adapter
+                if einv_prime_adapter.is_prime_file(f):
+                    prime_raw_files.append(f); continue
+            except ImportError:
+                pass
         # A canonical GSTR-1 workbook (META + RETURNS + COVERAGE, see gstr1_adapter.py) is recognised first.
         if "META" in sn and "COVERAGE" in sn and "RETURNS" in sn:
             try:
@@ -1278,6 +1296,20 @@ def classify_folder(folder="."):
         einv_adapter.set_context(gstin=self_gstin)
     except ImportError:
         pass
+    # GST Prime e-invoice: the export states no GSTIN either. Raw Prime files found in the folder are converted to
+    # canonical workbooks here (category detected by content); files whose category is ambiguous are reported.
+    if prime_raw_files or prime_b2b_files or prime_cdn_files:
+        try:
+            import einv_prime_adapter
+            einv_prime_adapter.set_context(gstin=self_gstin)
+            if prime_raw_files:
+                _built = einv_prime_adapter.build_for_run(prime_raw_files, os.path.join(os.getcwd(), "_canonical"))
+                if _built.get("b2b"):
+                    prime_b2b_files.append(_built["b2b"])
+                if _built.get("cdn"):
+                    prime_cdn_files.append(_built["cdn"])
+        except ImportError:
+            pass
     # An e-way bill export states no GSTIN of its own either -- self_gstin is in fact DERIVED from these
     # very files a few lines above, so a canonical e-way bill file built during that direction-detection
     # pass (above) is unavoidably named 'UNKNOWN' (the classic chicken-and-egg: the context isn't known
@@ -1300,6 +1332,7 @@ def classify_folder(folder="."):
         einv_month_map=einv_month_map, gstr2b_month_map=gstr2b_month_map,
         gstr1_files=gstr1_files, gstr3b_files=gstr3b_files,
         einv_files=einv_files, gstr2b_files=gstr2b_files,
+        prime_b2b_files=prime_b2b_files, prime_cdn_files=prime_cdn_files,
         classify_warnings=warnings,
         # BACKWARD-COMPAT single-path keys (first file found; old single-FY code
         # that doesn't know about *_month_map still works unchanged)

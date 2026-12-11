@@ -34,6 +34,9 @@ const PY_FILES = [
   "core/canonical_common.py",
   "core/einv_adapter.py",
   "core/einv_mapping.json",
+  "core/einv_prime_adapter.py",
+  "core/einv_prime_mapping.json",
+  "core/einv_prime_compare.py",
   "core/ewb_adapter.py",
   "core/ewb_mapping.json",
   "core/ledger_adapter.py",
@@ -155,6 +158,14 @@ result
 `, { _files: filePairs, _kind: kind, _work_dir: `/work/merge_${kind}_${++_callSeq}` });
 }
 
+async function callPrime(kind, filePairs) {
+  return await runPy(`
+files = [(n, bytes(d)) for n, d in _files]
+result = web_adapters.process_prime(_kind, files, _work_dir)
+result
+`, { _files: filePairs, _kind: kind, _work_dir: `/work/prime_${kind}_${++_callSeq}` });
+}
+
 async function callCanonicalPreview(source, name, data) {
   return await runPy(`
 result = web_adapters.process_canonical_preview(_source, _name, bytes(_data), _work_dir)
@@ -250,6 +261,7 @@ async function handleCall(msg) {
     let result;
     if (msg.adapter === "ewb") result = await callEwb(msg.args.direction, msg.args.filePairs);
     else if (msg.adapter === "merge") result = await callMerge(msg.args.mergeKind, msg.args.filePairs);
+    else if (msg.adapter === "prime") result = await callPrime(msg.args.primeKind, msg.args.filePairs);
     else if (msg.adapter === "canonical_preview") result = await callCanonicalPreview(msg.args.source, msg.args.name, msg.args.data);
     else if (msg.adapter === "gstr2b") result = await callGstr2b(msg.args.filePairs);
     else if (msg.adapter === "gstr3b") result = await callGstr3b(msg.args.filePairs);

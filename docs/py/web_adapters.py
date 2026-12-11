@@ -394,6 +394,8 @@ def process_full_scrutiny(files, bs_pl_data, work_dir):
         _adp.clear_cache()
         import boprofile_adapter as _adbo
         _adbo.clear_cache()
+        import einv_prime_adapter as _adpr
+        _adpr.clear_cache()
     except ImportError:
         pass
 
@@ -464,6 +466,13 @@ def process_full_scrutiny(files, bs_pl_data, work_dir):
                 cpath = os.path.join(cdir, name)
                 result["canonical_files"].append({"name": name, "bytes": _read_bytes(cpath)})
                 try:
+                    if name.startswith("Canonical_EINVPRIME_"):
+                        import einv_prime_adapter as _pa
+                        _sev = {"Critical": "ERROR", "High": "ERROR", "Medium": "WARNING"}
+                        result["canonical_issues"] += [
+                            {"source": "GST Prime", "id": i["id"], "severity": _sev[i["severity"]], "message": i["message"]}
+                            for i in _pa.read_canonical(cpath)["issues"] if i["severity"] in _sev]
+                        continue
                     if name.startswith("Canonical_GSTR3B_"):
                         import gstr3b_adapter as _ca
                         source = "GSTR-3B"
@@ -509,6 +518,53 @@ def process_full_scrutiny(files, bs_pl_data, work_dir):
     finally:
         master_build._safe_parse_bo = _orig_safe_parse_bo
         os.chdir(prev_cwd)
+
+
+def process_prime(kind, files, work_dir):
+    """One GST Prime e-invoice upload field ('b2b' = B2B invoices, 'cdn' = credit/debit notes): every uploaded
+    monthly file is validated and converted into ONE canonical workbook (einv_prime_adapter.py), which is what the
+    full scrutiny later reads. Files are processed separately per category - never mixed.
+
+    files: list of (filename, bytes). Returns {output_name, output_bytes, rows, canonical:{...}} in the same shape
+    the merge steps return, so the page shows 'converted OK / here are the issues' the same way. A set of files none
+    of which is usable raises ValueError with the plain-words reason (shown as-is on the page)."""
+    import einv_prime_adapter as pa
+    import gst_core
+    os.makedirs(work_dir, exist_ok=True)
+    src_dir = os.path.join(work_dir, "src")
+    os.makedirs(src_dir, exist_ok=True)
+    paths, seen = [], {}
+    for name, data in files:
+        base = os.path.basename(name)
+        n = seen.get(base, 0)
+        seen[base] = n + 1
+        fn = base if n == 0 else f"{os.path.splitext(base)[0]} ({n}){os.path.splitext(base)[1]}"
+        path = os.path.join(src_dir, fn)
+        with open(path, "wb") as f:
+            f.write(data)
+        paths.append(path)
+    pa.clear_cache()
+    try:
+        data = pa.build_canonical(paths, kind)
+    except gst_core.PeriodParseError as e:
+        raise ValueError(str(e)) from None
+    out = pa.write_canonical(data, os.path.join(work_dir, "out"))
+    meta = dict(data["meta"])
+    blob = _read_bytes(out)
+    sev = {"Critical": "ERROR", "High": "ERROR", "Medium": "WARNING", "Low": "INFO"}
+    notes = [f"{meta['files_processed']} of {meta['files_received']} file(s) processed; {meta['rows_read']} rows read: "
+             f"{meta['rows_processed']} processed, {meta['rows_processed_flagged']} processed with flags, "
+             f"{meta['rows_excluded_duplicate']} excluded as duplicates, {meta['rows_rejected']} rejected."]
+    if kind == "cdn":
+        notes.append("The GST Prime note file has no note type, number or date. Negative amounts are classed as Credit "
+                     "Notes (verified on the sample); anything else is held as 'Unidentified - Manual Verification "
+                     "Required'. The month of a note is taken later from the GSTR-1 note it matches.")
+    return {"output_name": os.path.basename(out), "output_bytes": blob, "rows": int(meta["rows_read"]),
+            "canonical": {"ok": True, "status": "OK" if meta["status"] == "OK" else meta["status"],
+                          "canonical_name": os.path.basename(out), "canonical_bytes": blob, "notes": notes,
+                          "issues": [{"id": i["id"], "severity": sev[i["severity"]],
+                                      "message": (f"{i['file']}" + (f" row {i['src_row']}" if i["src_row"] else "")
+                                                  + f": {i['message']}")} for i in data["issues"]]}}
 
 
 def process_pdf_export(xlsx_bytes, work_dir):

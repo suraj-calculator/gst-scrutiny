@@ -129,6 +129,12 @@ _EWB = {
 # ---- Sheet-level descriptions (default per sheet, regex on sheet name) --------------------
 # (pattern, source files, formula / logic, code location)
 _SHEETS = [
+    (r"^Prime E-Inv Recon$", "GST Prime e-invoice files (canonical), GSTR-1 file, BO Web E-Invoice file (if supplied), Outward E-Way Bill file",
+     "Left value - Right value = Difference. Prime invoices sit in the month of their invoice date; GSTR-1 in the engine's own period; invoices reported in another month are recognised as TIMING (EXPLAINED). Prime notes carry no date: month = month of the matched GSTR-1 note (same GSTIN + absolute amounts).",
+     "einv_prime_compare.build"),
+    (r"^Prime E-Inv Data Log$", "GST Prime canonical workbook(s): FILES, PRIME_B2B / PRIME_CDN, ISSUES sheets",
+     "Validation checks, file inventory, exception report, flagged/excluded/rejected rows and the note-month assignment table.",
+     "einv_prime_adapter / einv_prime_compare._write_log"),
     (r"^Master Dashboard$", "Every other sheet in this workbook (no input file read directly)",
      "Collects every FLAG / MISMATCH / REVIEW row from Comparison, Analysis, EWB, Doc-Series, HSN & Fraud, Forensic, Cancelled E-Inv and Flow sheets. Severity band from the rupee amount; PARENT / VIEW / ROLLUP level removes double counting. Column 'Source Reference' names the originating sheet + check ref.",
      "master_build.write_master_dashboard"),

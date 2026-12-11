@@ -1,0 +1,26 @@
+{
+  "_about": "GST Prime e-invoice canonical layer. Maps the columns of the 'GST-Prime: FORM GST-R1' Excel export (one sheet, title row 1, 'Total Records' row 2, headings row 3, data from row 4) to canonical fields. Headings are compared after lower-casing and stripping every non-alphanumeric character. 'required': true = the file is rejected with a plain message if the column is missing. 'type': 'amt' = a financial value kept as Decimal (blank/non-numeric = row REJECTED, never silently 0); 'raw' = kept as in the source. The export has NO IRN, acknowledgement number/date, supplier GSTIN, cancellation status, note number/date, note type or original-invoice reference - those are deliberately NOT mapped and stay null in the canonical file.",
+  "version": "1",
+  "banner_contains": "gst-prime",
+  "form_contains": "form gst-r1",
+  "header_row_scan": 12,
+  "total_records_regex": "total records\\s*:\\s*(\\d+)",
+  "fields": {
+    "s_no":    {"label": "S.No", "exact": ["S.No", "SNo", "Sr No"], "type": "raw", "required": true},
+    "gstin":   {"label": "GSTIN of the Receiver Tax Payer", "exact": ["GSTIN of the Receiver Tax Payer", "GSTIN of Receiver", "Receiver GSTIN"], "type": "raw", "required": true},
+    "invno":   {"label": "Invoice Number", "exact": ["Invoice Number", "Invoice No"], "type": "raw", "required": true},
+    "invdate": {"label": "Invoice Date", "exact": ["Invoice Date"], "type": "raw", "required": true},
+    "rcm":     {"label": "Reverse Charge", "exact": ["Reverse Charge"], "type": "raw"},
+    "rate":    {"label": "Tax Rate", "exact": ["Tax Rate", "Rate"], "type": "amt"},
+    "taxable": {"label": "Taxable Value", "exact": ["Taxable Value"], "type": "amt", "required": true},
+    "sgst":    {"label": "SGST", "exact": ["SGST", "State/UT Tax"], "type": "amt", "required": true},
+    "cgst":    {"label": "CGST", "exact": ["CGST", "Central Tax"], "type": "amt", "required": true},
+    "igst":    {"label": "IGST", "exact": ["IGST", "Integrated Tax"], "type": "amt", "required": true},
+    "cess":    {"label": "CESS", "exact": ["CESS", "Cess Amount"], "type": "amt"}
+  },
+  "note_sign_rules": {
+    "_about": "Verified against the sample export (23 files): all 41 note rows are negative and all 41 match a Credit Note ('C') in the portal e-invoice file. NO positive note row exists in the sample, so 'positive = Debit Note' is UNVERIFIED and stays off. Set positive_is_debit_note_verified to true ONLY after a Prime file that contains a debit note confirms it.",
+    "negative_is_credit_note": true,
+    "positive_is_debit_note_verified": false
+  }
+}

@@ -24,9 +24,15 @@ const UPLOAD_SECTIONS = [
   { id: "ewb_outward", step: 2, title: "Outward E-Way Bill", required: false, py: { kind: "ewb", direction: "outward" }, canonicalSource: "ewb",
     desc: "EWB MIS Report exports from the outward E-Way Bill portal folder.",
     accept: "EWB_MIS_Report_Excel (N).xls" },
-  { id: "einv", step: 3, title: "E-Invoice", required: false, py: { kind: "merge", mergeKind: "einv" }, canonicalSource: "einv",
+  { id: "einv", step: 3, title: "E-Invoice – BO Web", required: false, py: { kind: "merge", mergeKind: "einv" }, canonicalSource: "einv",
     desc: "Monthly E-Invoice exports, any number of periods.",
     accept: "per-period E-Invoice .xlsx" },
+  { id: "einv_prime_b2b", step: "3a", title: "E-Invoice – GST Prime B2B Invoices", required: false, py: { kind: "prime", primeKind: "b2b" },
+    desc: "GST Prime B2B invoice exports (\"GST-Prime: FORM GST-R1\"), one file per month, any number of months. Optional — works alone or together with the BO Web upload.",
+    accept: "GST-Prime FORM GST-R1 .xlsx (invoice files)" },
+  { id: "einv_prime_cdn", step: "3b", title: "E-Invoice – GST Prime Credit/Debit Notes", required: false, py: { kind: "prime", primeKind: "cdn" },
+    desc: "GST Prime credit/debit note exports, one file per month. The export has no note type, number or date: negative amounts are read as Credit Notes, anything else is held for manual verification. Optional.",
+    accept: "GST-Prime FORM GST-R1 .xlsx (note files)" },
   { id: "gstr1", step: 4, title: "GSTR-1", required: true, py: { kind: "merge", mergeKind: "gstr1" }, canonicalSource: "gstr1",
     desc: "Monthly or quarterly GSTR-1 exports for the financial year.",
     accept: "per-period GSTR-1 .xlsx" },
@@ -266,6 +272,9 @@ async function callGstr3b(filePairs, onStarted) {
 }
 async function callGstr2b(filePairs, onStarted) {
   return await callWorker("gstr2b", { filePairs }, { onStarted });
+}
+async function callPrime(primeKind, filePairs, onStarted) {
+  return await callWorker("prime", { primeKind, filePairs }, { onStarted });
 }
 async function callCanonicalPreview(source, name, data, onStarted) {
   return await callWorker("canonical_preview", { source, name, data }, { onStarted });
@@ -596,6 +605,9 @@ async function processSection(cfg, filePairs) {
       extraLine = result ? `${result.rows} rows merged` : null;
     } else if (cfg.py.kind === "merge") {
       result = await callMerge(cfg.py.mergeKind, filePairs, onStarted);
+    } else if (cfg.py.kind === "prime") {
+      result = await callPrime(cfg.py.primeKind, filePairs, onStarted);
+      extraLine = result ? `${result.rows} rows read` : null;
     } else if (cfg.py.kind === "gstr2b") {
       result = await callGstr2b(filePairs, onStarted);
     } else if (cfg.py.kind === "gstr3b") {
