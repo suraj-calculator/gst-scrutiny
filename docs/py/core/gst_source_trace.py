@@ -104,28 +104,6 @@ _ANALYSIS = {
 }
 
 # ---- EWB matrix ---------------------------------------------------------------------------
-_EWB = {
-    "#1": "Outward E-Way-Bill file (doc no.) vs " + G1B2B + " invoice numbers. Formula: EWB-Out doc numbers not found in GSTR-1.",
-    "#2": "Outward EWB assessable value vs " + G1B2B + " taxable value, per matched invoice. Formula: flag if |diff| > 1% of value.",
-    "#3": "Outward EWB docs (tax-bearing) with no matching GSTR-1 invoice no.",
-    "#4": G1B2B + " inter-state invoices > Rs 50,000 with no outward EWB (EWB_THRESHOLD = 50,000).",
-    "#5": "Outward EWB vs E-Invoice IRN list (matched on document number).",
-    "#6": "Outward EWB value vs E-Invoice value, matched documents.",
-    "#10": "Inward EWB file vs GSTR-2B invoice-level b2b: invoice-number match.",
-    "#12": "Inward EWB (tax-bearing) with no matching GSTR-2B invoice (see 'EWB Full-Year Reconciliation' for the FY-wide re-match).",
-    "#13": "GSTR-2B inter-state invoices > Rs 50,000 vs Inward EWB list.",
-    "#15": "Same document number present in both Outward EWB and Inward EWB (self-transaction).",
-    "#16": "EWB generation date vs document date in the EWB file. Formula: lag = generation date - document date.",
-    "#17": "Three-way match: " + G1B2B + " vs E-Invoice vs Outward EWB on invoice number.",
-    "#18": "EWB-Out HSN-wise assessable value vs GSTR-1 'hsn' sheet and E-Invoice.",
-    "#22": "EWB validity/expiry fields vs supply dates (needs validity column in the EWB export).",
-    "#24": "EWB cancel date vs return filing date (needs cancel column in the EWB export).",
-    "#25": "Outward EWB assessable total / " + G1B2B + " taxable total. Formula: ratio = EWB value / GSTR-1 B2B taxable (services HSN carved out).",
-    "#26": "Inward EWB assessable total / GSTR-2B b2b taxable total (ratio).",
-    "#27": "Outward EWB: same vehicle number repeated between the same GSTIN pair.",
-    "#28": "Inward EWB documents matched to GSTR-2B supplier (supplier GSTIN present in 2B).",
-}
-
 # ---- Sheet-level descriptions (default per sheet, regex on sheet name) --------------------
 # (pattern, source files, formula / logic, code location)
 _SHEETS = [
@@ -142,9 +120,10 @@ _SHEETS = [
      "Left value - Right value = Difference, row by row. The exact cells for each side are in this column.",
      "gst_parsers_returns.build_comparisons / gst_report.write_comparison"),
     (r"Analysis$", "GSTR-1, GSTR-3B, E-Invoice files", "14-check engine; see the row's Ref.", "gst_checks_monthly.run_checks"),
-    (r"EWB$", "Outward / Inward E-Way-Bill files, GSTR-1, E-Invoice, GSTR-2B", "28-check E-Way-Bill matrix; see the row's Ref.", "gst_checks_monthly (eway)"),
     (r"EWB Detail$", "Outward / Inward E-Way-Bill files",
-     "Row-level detail behind the matching EWB sheet's findings; each row is one EWB document from the EWB file (same month).", "gst_checks_monthly (eway)"),
+     "Row-level detail behind the month's 28-check E-Way-Bill matrix; each row is one EWB document from the EWB file (same month).", "gst_checks_monthly (eway)"),
+    (r"^Month Processing Log$", "Every GSTR-1 / 3B / 2B / E-Invoice / E-Way-Bill input",
+     "Per month: records in the input, records processed, sheets written and any error.", "master_build.build_month_log"),
     (r"^Doc-Series Integrity$", "GSTR-1 file -> sheet 'doc_issue' (Table 13), GSTR-1 b2b invoice numbers, Cancelled E-Invoices, B2CS",
      "Table-13 declared range -> list every serial in the range -> missing = declared serial not present in GSTR-1 invoices; extra = invoice beyond declared range; gaps explained by cancelled e-invoices / B2CS before being flagged.",
      "master_build.write_doc_series"),
@@ -163,7 +142,7 @@ _SHEETS = [
      "gst_checks_forensic"),
     (r"^Cancelled E-Invoices$", "E-Invoice file (cancel column), GSTR-1 b2b, Outward EWB",
      "D2a: cancelled IRN that still has a live GSTR-1 b2b row. D2b: cancelled IRN that still has a live outward EWB.", "gst_checks_forensic.build_cancelled_einvoice_findings"),
-    (r"^EWB Pattern - Annual$", "Month EWB sheets (#13 / #15 / #17 / #27 findings)", "Consolidated per subject: months fired out of 12, total value. Column 'Source (month tabs)' names the monthly sheets.", "master_build.write_ewb_pattern_annual"),
+    (r"^EWB Pattern - Annual$", "Month E-Way-Bill checks (#13 / #15 / #17 / #27 findings)", "Consolidated per subject: months fired out of 12, total value. Column 'Source (month tabs)' names the monthly sheets.", "master_build.write_ewb_pattern_annual"),
     (r"^IRN Late-Gen - Annual$", "E-Invoice file (IRN date), invoice date, Outward EWB date", "Delay days = IRN date - invoice date; EWB-before-IRN timing check.", "master_build.write_irn_late_annual"),
     (r"^ITC-Blocked Inv - Annual$", "GSTR-2B file ('ITC Availability' = No)", "Invoices GSTR-2B itself marks as ITC not available; occurrences per supplier.", "master_build.write_itc_blocked_annual"),
     (r"^Round-Number Inv - Annual$", "GSTR-1 b2b", "Lines where taxable value AND tax are both exact round numbers.", "master_build.write_round_number_annual"),
@@ -233,7 +212,6 @@ def _annotate_rows(ws, name, hdr, col):
         default = f"Source: {src}. Logic: {how} Code: {code}."
     is_cmp = name.endswith("Comparison")
     is_ana = name.endswith("Analysis")
-    is_ewb = name.endswith("EWB")
     grid = {}
     for (r, c), cell in ws._cells.items():
         if r > hdr and c < col and cell.value is not None:
@@ -255,10 +233,10 @@ def _annotate_rows(ws, name, hdr, col):
                         "rate compared with the date-versioned HSN rate table (gst_checks_hsn_fraud).")
             else:
                 text = _comparison_text(str(g.get(2) or ""), g.get(3), g.get(5))
-        elif is_ana or is_ewb:
+        elif is_ana:
             m = re.match(r"(#\d+)", str(g.get(1) or "").strip())
             if m:
-                text = (_ANALYSIS if is_ana else _EWB).get(m.group(1))
+                text = _ANALYSIS.get(m.group(1))
         if text is None and default and not big and not (is_cmp and len(g) == 1):
             text = default
         if text:

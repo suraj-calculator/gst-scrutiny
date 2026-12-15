@@ -58,7 +58,9 @@ ISSUE_COLS = cc.ISSUE_COLS
 _AMOUNT_FIELDS = {"invval", "noteval", "taxable", "igst", "cgst", "sgst", "cess"}
 _GSTIN_RE = re.compile(r"^[0-9A-Z]{15}$")
 _PERIOD_TAG_RE = re.compile(r"^[A-Za-z]{3}'\d{2}$")
-_FILENAME_RE = re.compile(r"(?:^|_)(\d{2})(\d{4})_([0-9A-Za-z]{15})_GSTR2B")
+# Group 4 is 'Q' for a quarterly filer's statement, group 5 the part number: MMYYYY is then the quarter END and
+# part 1/2/3 is the quarter's 1st/2nd/3rd monthly statement.
+_FILENAME_RE = re.compile(r"(?:^|_)(\d{2})(\d{4})_([0-9A-Za-z]{15})_GSTR2B(Q?)(?:_\d{8}_(\d+))?")
 _MONTH_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 _CONTEXT = {"gstin": None, "fy": None}
@@ -227,6 +229,8 @@ def _period_from_readme_or_filename(wb, path):
     m = _FILENAME_RE.search(os.path.basename(path))
     if m:
         month, year = int(m.group(1)), int(m.group(2))
+        if m.group(4) and month in (3, 6, 9, 12) and m.group(5) in ("1", "2", "3"):
+            month = month - 3 + int(m.group(5))
         if 1 <= month <= 12:
             fy_start = year if month >= 4 else year - 1
             return f"{fy_start}-{str((fy_start + 1) % 100).zfill(2)}", _MONTH_ABBR[month - 1]

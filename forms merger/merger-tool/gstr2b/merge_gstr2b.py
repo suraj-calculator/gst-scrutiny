@@ -66,13 +66,14 @@ its block instead of reusing a single shared header.
 """
 import os
 import shutil
+from datetime import datetime, timedelta
 
 from openpyxl import Workbook, load_workbook
 from gst_merge_common import (
     find_xlsx_files, detect_file_type, fy_start_year, month_key,
     sheet_max_data_row, write_separator, HEADER_FONT, copy_sheet_full, warn_duplicates,
     robust_read_meta, looks_like_fy, looks_like_tax_period, meta_from_filename,
-    banner_periods,
+    banner_periods, MONTH_NUM_TO_NAME,
 )
 
 # detect_file_type() return values that count as "a GSTR-2B file" for this
@@ -127,6 +128,26 @@ def detect_header_rows(ws, default=6, max_scan_row=10):
     return max(candidates) if candidates else default
 
 
+def filing_window_month(wb):
+    """The statement month implied by the supplier filing dates on B2B: month M's GSTR-2B holds returns filed
+    from about the 12th of M to the 13th of the next month, so (median filing date - 13 days) falls in M.
+    None when there are no dates to check against."""
+    if "B2B" not in wb.sheetnames:
+        return None
+    col, dates = None, []
+    for row in wb["B2B"].iter_rows(values_only=True):
+        if col is None:
+            col = next((i for i, v in enumerate(row) if v and "Filing Date" in str(v)), None)
+            continue
+        try:
+            dates.append(datetime.strptime(str(row[col]).strip(), "%d/%m/%Y"))
+        except (ValueError, IndexError):
+            pass
+    if not dates:
+        return None
+    return MONTH_NUM_TO_NAME[(sorted(dates)[len(dates) // 2] - timedelta(days=13)).month]
+
+
 def read_meta(wb, path):
     # Banner rows exist only in a workbook this tool already merged. That check comes FIRST: such a
     # file also carries the first period's 'Read me', and trusting it re-stamped the whole year as
@@ -142,6 +163,13 @@ def read_meta(wb, path):
     #   the portal-format filename -- never a guess from invoice dates.
     meta = meta_from_filename(path)
     if meta is not None:
+        if meta.get("quarterly_part"):
+            found = filing_window_month(wb)
+            if found and found != meta["tax_period"]:
+                print(f"\n[SKIP] {path}")
+                print(f"  The filename says this is the {meta['tax_period']} statement, but its supplier filing dates "
+                      f"belong to {found}. Not guessing: re-download it from the portal under its original name.")
+                return None
         return meta
 
     print(f"\n[SKIP] {path}")

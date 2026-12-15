@@ -13,8 +13,10 @@ fast local testing — see test_web_adapters.py) and under Pyodide in the
 browser (see app.js). Nothing here is Pyodide-specific.
 """
 
+import contextlib
 import glob
 import importlib
+import io
 import os
 import re
 import sys
@@ -84,6 +86,7 @@ def process_ewb(inward_files, outward_files, work_dir):
     import auto_ewb_merger
 
     log = []
+    failed = {"inward": [], "outward": []}
     inward_dir = os.path.join(work_dir, auto_ewb_merger.INWARD_FOLDER)
     outward_dir = os.path.join(work_dir, auto_ewb_merger.OUTWARD_FOLDER)
     os.makedirs(inward_dir, exist_ok=True)
@@ -101,10 +104,13 @@ def process_ewb(inward_files, outward_files, work_dir):
     try:
         # Convert every raw .xls in both folders to real .xlsx first
         # (mirrors convert_ewb_files.main(), minus its input()/print noise).
-        for folder in (auto_ewb_merger.INWARD_FOLDER, auto_ewb_merger.OUTWARD_FOLDER):
+        for direction, folder in (("inward", auto_ewb_merger.INWARD_FOLDER),
+                                  ("outward", auto_ewb_merger.OUTWARD_FOLDER)):
             for path in glob.glob(os.path.join(folder, "*.xls")):
                 ok = convert_ewb_files.convert_file(path)
                 log.append(f"convert {os.path.basename(path)}: {'ok' if ok else 'FAILED'}")
+                if not ok:
+                    failed[direction].append(os.path.basename(path))
 
         auto_ewb_merger.merge_all_files()
 
@@ -135,6 +141,9 @@ def process_ewb(inward_files, outward_files, work_dir):
                 "output_bytes": _read_bytes(outward_out),
             }
 
+        for direction, names in failed.items():
+            if result[direction] and names:
+                result[direction]["skipped"] = sorted(names)
         return result
     finally:
         os.chdir(prev_cwd)
@@ -237,7 +246,14 @@ def process_gstr2b(files, work_dir):
         )
 
     aligned = [(os.path.basename(p), _read_bytes(p)) for p in paths]
-    return process_merge("gstr2b", aligned, os.path.join(work_dir, "merge"))
+    log_buf = io.StringIO()
+    with contextlib.redirect_stdout(log_buf):
+        result = process_merge("gstr2b", aligned, os.path.join(work_dir, "merge"))
+    print(log_buf.getvalue())
+    if result:
+        # a file the merger could not place in a period is left out: tell the page, don't only print it
+        result["skipped"] = sorted({os.path.basename(x) for x in re.findall(r"^\[SKIP\] (.+)$", log_buf.getvalue(), re.M)})
+    return result
 
 
 # source key -> (canonical-layer module, plain-language label, extra build argument or None).
@@ -362,9 +378,6 @@ def process_full_scrutiny(files, bs_pl_data, work_dir):
     inputs) — the caller should catch and surface that message as-is, since
     it's already written to be a clear, actionable explanation.
     """
-    import contextlib
-    import io
-
     # Fresh parser caches for every run. The parsers key their caches by (relative) path and the
     # module stays loaded between runs in the same tab, so without this a second run would silently
     # reuse the PREVIOUS run's parsed GSTR-2B / HSN data for a different file at the same path.
@@ -449,6 +462,7 @@ def process_full_scrutiny(files, bs_pl_data, work_dir):
             "output_name": outfile,
             "output_bytes": _read_bytes(outfile),
             "log": log_buf.getvalue(),
+            "month_log": [{k: r[k] for k in ("month", "status", "notes")} for r in master_build.LAST_MONTH_LOG],
             "taxpayer_name": (_bo.get("legal_name") or _bo.get("trade_name")
                               or (_res_seen.get("res") or {}).get("company_name") or None),
         }
@@ -565,18 +579,6 @@ def process_prime(kind, files, work_dir):
                           "issues": [{"id": i["id"], "severity": sev[i["severity"]],
                                       "message": (f"{i['file']}" + (f" row {i['src_row']}" if i["src_row"] else "")
                                                   + f": {i['message']}")} for i in data["issues"]]}}
-
-
-def process_pdf_export(xlsx_bytes, work_dir):
-    """Renders the already-built GST_MASTER workbook (see
-    process_full_scrutiny's output_bytes) to PDF -- the "Download PDF"
-    button's backend. Re-runs no scrutiny logic, just formats the finished
-    result. See gst_report_pdf.py for the actual rendering.
-
-    Returns {"output_bytes": bytes}.
-    """
-    import gst_report_pdf
-    return {"output_bytes": gst_report_pdf.render_workbook_pdf(xlsx_bytes, work_dir)}
 
 
 def process_pdf_to_excel(files, work_dir):

@@ -1838,6 +1838,8 @@ def _load_2b_file_data(path):
 def _use_canonical_2b(path):
     """True when GSTR-2B should go through the canonical layer: the switch in gst_config (or the
     GST_2B_CANONICAL env var) is on, or `path` already IS a canonical 2B workbook."""
+    if not path:
+        return False          # no GSTR-2B for this period: the direct reader reports it as 'not available'
     env = os.environ.get("GST_2B_CANONICAL")
     if env is not None:
         on = env.strip() == "1"

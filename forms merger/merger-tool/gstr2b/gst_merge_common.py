@@ -313,7 +313,7 @@ MONTH_NUM_TO_NAME = {
 # '(?:^|_)' accepts the token at the start of the filename OR after an underscore, so both
 # the bare portal filename and a timestamp-prefixed one still match.
 FILENAME_META_RE = re.compile(
-    r'(?:^|_)(\d{2})(\d{4})_([0-9A-Za-z]{15})_GSTR2B_(\d{2})(\d{2})(\d{4})_'
+    r'(?:^|_)(\d{2})(\d{4})_([0-9A-Za-z]{15})_GSTR2B(Q?)_(\d{2})(\d{2})(\d{4})_(\d+)'
 )
 
 
@@ -330,8 +330,13 @@ def meta_from_filename(path):
     m = FILENAME_META_RE.search(os.path.basename(path))
     if not m:
         return None
-    mm, yyyy, gstin, gd, gm, gy = m.groups()
+    mm, yyyy, gstin, quarterly, gd, gm, gy, part = m.groups()
     month, year = int(mm), int(yyyy)
+    if quarterly:
+        # GSTR2BQ: MMYYYY is the quarter END; part 1/2/3 is the quarter's 1st/2nd/3rd monthly statement.
+        if month not in (3, 6, 9, 12) or part not in ("1", "2", "3"):
+            return None
+        month = month - 3 + int(part)
     if month not in MONTH_NUM_TO_NAME:
         return None
     fy_start = year if month >= 4 else year - 1
@@ -341,6 +346,7 @@ def meta_from_filename(path):
         "gstin": gstin,
         "legal_name": None,
         "generated_on": f"{gd}/{gm}/{gy}",
+        "quarterly_part": bool(quarterly),
     }
 
 

@@ -194,6 +194,7 @@ import os
 import re
 import sys
 import datetime as _dt
+import traceback
 import openpyxl
 from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 from openpyxl.formatting.rule import DataBarRule
@@ -450,7 +451,7 @@ def write_ewb_pattern_annual(ws, month_results, hsn_findings):
     One row per distinct check-subject, sorted by total value moved (a high-value repeat pair is
     a bigger question mark than a low-value one at the same frequency), with a frequency
     signal distinguishing "fired most months -> likely routine" from "fired in only 1-3 months
-    -> worth a closer look". Existing per-month EWB/EWB Detail sheets are unchanged -- this is
+    -> worth a closer look". Existing per-month EWB Detail sheets are unchanged -- this is
     additive, nothing is deleted."""
     ws.cell(1, 1, "EWB PATTERN CHECKS -- ANNUAL SUMMARY").font = TITLEF
     ws.cell(2, 1, "Consolidates checks that recur nearly every month but were only ever visible "
@@ -949,7 +950,8 @@ def write_master_dashboard(ws, month_results, months_covered, months_gap, rect_p
             if f.sev in ("FLAG", "REVIEW"):
                 items.append((RANK[f.sev], mo, "E-Way-Bill", f.ref, f.title, f.sev, f.detail,
                               _extract_ewb_amount(f),
-                              f"See '{sheet_name('EWB', mo)}' or '{sheet_name('EWB Detail', mo)}', ref {f.ref}"))
+                              f"See '{sheet_name('EWB Detail', mo)}', ref {f.ref}" if f.rows and f.ref not in ("#1", "#10")
+                              else f"E-way bill check {f.ref} ({mo}): full finding is in this row's Detail"))
         for dg in res["doc_gap"]:
             still_unexplained = dg.get("still_unexplained", dg.get("missing", []))
             explained_by_einv = dg.get("explained_by_cancelled_einvoice", [])
@@ -2443,6 +2445,80 @@ def write_hsn_detail(ws, hsn_rows, month_label):
     ws.freeze_panes = "A5"
 
 
+LAST_MONTH_LOG = []   # rows of the last run's 'Month Processing Log', for the web page
+
+
+def build_month_log(res, months_covered, run_months, units, month_results, run_errors, fy_2b_lines,
+                    ewb_out_rows, ewb_in_rows, sheetnames):
+    """One row per period found in any GSTR-1 / 3B / 2B / E-Invoice input: what came in, what was processed,
+    what reached the workbook. A period that should have sheets and has none is a validation error."""
+    maps = [res.get(k) or {} for k in ("gstr1_month_map", "gstr3b_month_map", "gstr2b_month_map", "einv_month_map")]
+    results = {r["month"]: r for r in month_results}
+    errors = dict(run_errors)
+    rows = []
+    for m in _sort_months_chronologically(set().union(*maps)):
+        g1, g3b, twob, einv = (m in x for x in maps)
+        anchor = next((a for a, ms in units.items() if m in ms), None)
+        r = results.get(m)
+        out_in = [len(ewbp.filter_by_month(x, m)) for x in (ewb_out_rows, ewb_in_rows)]
+        done = [r["meta"]["ewb_out_n"], r["meta"]["ewb_in_n"]] if r else [0, 0]
+        sheets = [s for s in (sheet_name(p, m) for p in ("Comparison", "Analysis", "EWB Detail")) if s in sheetnames]
+        detail = sum(len(f.rows) - 1 for f in r["findings27"] if f.rows and f.ref not in ("#1", "#10")) if r else 0
+        notes = []
+        if m in errors:
+            status, notes = "FAILED", [errors[m]]
+        elif anchor and anchor != m:
+            status, notes = "IN QUARTER", [f"analysed inside the quarter labelled {anchor}"]
+        elif m not in run_months:
+            missing = [n for n, have in (("GSTR-1", g1), ("GSTR-3B", g3b)) if not have]
+            status = "NOT PROCESSED"
+            notes = [f"no {' / '.join(missing)} for this period" if missing
+                     else "quarterly return without its quarter-end GSTR-1"]
+        elif len(sheets) < 3:
+            status, notes = "VALIDATION ERROR", ["period is in the input but its sheets are missing from the output"]
+        else:
+            status = "PROCESSED"
+            if not twob:
+                status = "PROCESSED - NO GSTR-2B"
+                notes.append("no GSTR-2B statement was supplied for this month: GSTR-2B checks were not run")
+        rows.append(dict(
+            month=m, status=status,
+            g1_lines=len(r["comp_raw"]["g1"].get("lines", {})) if r else ("supplied" if g1 else "NOT SUPPLIED"),
+            gstr3b="supplied" if g3b else "NOT SUPPLIED",
+            twob_rows=(sum(1 for k in ("b2b", "cdnr") for x in fy_2b_lines[k] if x.get("_stmt") == m)
+                       if twob else "NOT SUPPLIED"),
+            einv="supplied" if einv else "NOT SUPPLIED",
+            ewb_out_in=out_in[0], ewb_out_done=done[0], ewb_in_in=out_in[1], ewb_in_done=done[1],
+            detail_rows=detail, sheets=", ".join(sheets) or "none", notes="; ".join(notes)))
+    return rows
+
+
+def write_month_log(ws, rows, ewb_outside):
+    ws.cell(1, 1, "MONTH PROCESSING LOG -- input records vs what was processed and written").font = TITLEF
+    ws.cell(2, 1, "'EWB Detail rows' lists only the documents a check reports on, so it is not expected to "
+                  "equal the number of e-way bills processed.").font = Font(size=9, italic=True)
+    cols = [("month", "Month", 10), ("status", "Status", 26), ("g1_lines", "GSTR-1 invoice lines read", 14),
+            ("gstr3b", "GSTR-3B", 13), ("twob_rows", "GSTR-2B rows (B2B + CDN)", 15), ("einv", "E-Invoice", 13),
+            ("ewb_out_in", "EWB outward in input", 12), ("ewb_out_done", "EWB outward processed", 12),
+            ("ewb_in_in", "EWB inward in input", 12), ("ewb_in_done", "EWB inward processed", 12),
+            ("detail_rows", "EWB Detail rows written", 12), ("sheets", "Sheets in output", 48),
+            ("notes", "Errors / notes", 90)]
+    for i, (_, head, width) in enumerate(cols, 1):
+        ws.cell(4, i, head)
+        ws.column_dimensions[get_column_letter(i)].width = width
+    _style_header(ws, 4, len(cols))
+    for r, row in enumerate(rows, 5):
+        for i, (key, _, _) in enumerate(cols, 1):
+            c = ws.cell(r, i, row[key])
+            c.border = BORDER
+            c.alignment = Alignment(vertical="top", wrap_text=i >= 12)
+        ws.cell(r, 2).fill = (GREEN if row["status"] in ("PROCESSED", "IN QUARTER")
+                              else AMBER if row["status"].startswith("PROCESSED") else RED)
+    if any(ewb_outside):
+        ws.cell(len(rows) + 6, 1, f"E-way bills dated outside every period above (not analysed month-wise): "
+                                  f"outward {ewb_outside[0]}, inward {ewb_outside[1]}.").font = Font(bold=True, color="C00000")
+
+
 def main(folder="."):
     print("Classifying folder (merged files)...")
     res = classify_folder(folder)
@@ -2676,8 +2752,13 @@ def main(folder="."):
             # ROBUSTNESS (new): one month's unexpected parsing issue no longer takes down the
             # entire multi-year run. Logged loudly, and the Dashboard will show this month as
             # having zero findings WITH an explicit note -- never silently dropped.
-            print(f"  *** ERROR processing {m}: {ex} -- this month is SKIPPED, all other months continue. ***")
-            run_errors.append((m, str(ex)))
+            at = traceback.extract_tb(ex.__traceback__)[-1]
+            used = ", ".join(f"{k}={os.path.basename(v) if v else 'none'}" for k, v in files.items())
+            err = (f"{type(ex).__name__}: {ex} [stage: {os.path.basename(at.filename)}:{at.lineno} {at.name}; "
+                   f"inputs: {used}]")
+            print(f"  *** ERROR processing {m}: {err} -- this month is SKIPPED, all other months continue. ***")
+            print(traceback.format_exc())
+            run_errors.append((m, err))
             continue
         month_results.append(out)
         month_g1_lines[m] = out["comp_raw"]["g1"].get("lines", {})
@@ -2872,6 +2953,10 @@ def main(folder="."):
         for m, err in run_errors:
             r += 1
             ws_dash.cell(r, 1, f"  {m}: {err}")
+        # also in the header, so it cannot be missed below several hundred rows
+        ws_dash.cell(3, 1, f"{ws_dash.cell(3, 1).value}  |  *** FAILED TO PROCESS ({len(run_errors)}): "
+                            f"{', '.join(m for m, _ in run_errors)} -- see 'Month Processing Log' ***")
+        ws_dash.cell(3, 1).font = Font(size=10, bold=True, color="C00000")
 
     _hsn_rows_cache = {}   # keyed by resolved GSTR-1 file path -- avoids re-parsing the same
                            # merged file once per month when several months share one file
@@ -2895,8 +2980,7 @@ def main(folder="."):
         # REVIEW" table -- genuinely duplicate data, one raw Table-12 dump, one a rate-review
         # table, both keyed off the identical per-month HSN rows. `write_hsn_detail()` itself is
         # left defined (unused) rather than deleted, in case it's wanted again later.
-        uni.write_eway(wb.create_sheet(sheet_name("EWB", m)), wb.create_sheet(sheet_name("EWB Detail", m)),
-                        res_m["findings27"])
+        uni.write_eway(wb.create_sheet(sheet_name("EWB Detail", m)), res_m["findings27"])
 
     write_doc_series(wb.create_sheet("Doc-Series Integrity"), month_results)
     write_rectification_sheet(wb.create_sheet("Rectification Pairs"), rect_pairs, annual_data["bo"]["drc_payments"])
@@ -3030,6 +3114,17 @@ def main(folder="."):
     sheets_by_name = {s.title: s for s in wb._sheets}
     wb._sheets = [sheets_by_name[n] for n in base_names + desired_tail]
 
+
+    LAST_MONTH_LOG[:] = build_month_log(res, months_covered, run_months, _units, month_results, run_errors,
+                                        fy_2b_lines, ewb_out_rows, ewb_in_rows, set(wb.sheetnames))
+    _labels = {r["month"] for r in LAST_MONTH_LOG}
+    ewb_outside = [len(x) - sum(len(ewbp.filter_by_month(x, m)) for m in _labels) for x in (ewb_out_rows, ewb_in_rows)]
+    write_month_log(wb.create_sheet("Month Processing Log"), LAST_MONTH_LOG, ewb_outside)
+    for row in LAST_MONTH_LOG:
+        print(f"[month] {row['month']}: {row['status']}" + (f" -- {row['notes']}" if row["notes"] else ""))
+    _bad = [r["month"] for r in LAST_MONTH_LOG if r["status"] in ("FAILED", "VALIDATION ERROR", "NOT PROCESSED")]
+    if _bad:
+        print(f"*** COMPLETENESS CHECK FAILED: {', '.join(_bad)} found in the input but not in the output. ***")
     # Traceability pass (appends a 'Source & Formula' column to every sheet + a 'Source Map'
     # sheet; never changes an existing cell, never allowed to fail the run).
     try:

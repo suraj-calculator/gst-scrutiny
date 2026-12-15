@@ -63,6 +63,14 @@ def convert_file(file_path):
     output_file = file_path.replace('.xls', '.xlsx')
     
     print(f"  Converting: {file_name}")
+
+    # An Excel 'Save as Web Page' wrapper holds no data (it is in a separate _files folder). The CSV fallback
+    # below would merge its HTML source as if it were e-way bill rows, so refuse it.
+    with open(file_path, "rb") as f:
+        if b"Excel Workbook Frameset" in f.read(4096):
+            print(f"    NOT CONVERTED: {file_name} is a web-page wrapper without its data. "
+                  "Download the report again from the e-way bill portal.")
+            return False
     
     # Method 1: Try reading as HTML
     if convert_html_to_excel(file_path, output_file):

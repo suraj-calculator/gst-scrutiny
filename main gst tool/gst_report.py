@@ -469,62 +469,13 @@ def write_analysis14(ws, findings):
                 ws.column_dimensions[col].width = want
 
 
-def write_eway(ws_find, ws_det, findings):
-    """The 28-check EWB matrix + per-check detail — same content gst_eway_recon writes
-    (#1-#27 original, #28 added: inward EWB docs whose matched 2B invoice/note wasn't
-    e-invoiced -- see gst_checks_monthly.run())."""
-    ws_find.cell(1, 1, f"E-WAY BILL RECONCILIATION (28-check matrix) — {raw.PERIOD_LABEL}").font = TITLEF
-    ws_find.cell(2, 1, f"GSTIN {eway.SELF_GSTIN}  |  {raw.COMPANY_NAME or '(company auto-detected)'}").font = Font(size=9, italic=True)
-    counts = {s: sum(1 for x in findings if x.sev == s) for s in ("FLAG", "REVIEW", "INFO", "PASS", "SKIPPED")}
-    ws_find.cell(3, 1, "  ".join(f"{s}: {c}" for s, c in counts.items())).font = Font(bold=True, size=10)
-    hdr = ["Ref", "Check", "Result", "Detail"]
-    for i, h in enumerate(hdr, 1):
-        ws_find.cell(5, i, h)
-    _style_header(ws_find, 5, 4)
-    r = 6
-    detail_blocks = []
-    for f in findings:
-        ws_find.cell(r, 1, f.ref); ws_find.cell(r, 2, f.title)
-        cv = ws_find.cell(r, 3, f.sev); cv.fill = SEV_FILL[f.sev]; cv.font = SEV_FONT[f.sev]
-        cv.alignment = Alignment(horizontal="center")
-        ws_find.cell(r, 4, f.detail)
-        for c in range(1, 5):
-            cell = ws_find.cell(r, c); cell.border = BORDER
-            cell.alignment = Alignment(vertical="top", wrap_text=(c in (2, 4)))
-            if c != 3:
-                cell.font = Font(size=10)
-        r += 1
-        # BUG FIX (reported: headings inconsistent month to month, e.g. December's EWB Detail
-        # missing #3 entirely, May showing 7 headings while other months show fewer): the old
-        # filter `len(f.rows) > 1` dropped a check's WHOLE block whenever it had zero data rows
-        # that month (a check that always attaches [HEADER] + [...] ends up length 1 on a clean
-        # month, since the header alone doesn't count as "having rows"). That made the set of
-        # headings shown vary month to month based on which checks happened to have something to
-        # report, rather than showing every check consistently with an explicit "nothing this
-        # month" where genuinely clean. Fixed: any check that attaches a header at all (length
-        # >= 1) now always gets its block, whether or not it has data rows underneath.
-        # PER EXPLICIT REQUEST: the EWB Detail sheet should only carry rows worth investigating,
-        # not a full listing of everything that's confirmed present/matched -- #1 ("EWB-Out
-        # invoice present in GSTR-1") and #10 ("EWB-In invoice matched to GSTR-2B") are
-        # confirmatory checks whose detail table is a listing of the MATCHED documents, not a
-        # mismatch -- removed from this sheet only. Nothing about the check itself changes: it
-        # still runs, and its ref/title/severity/summary-detail line still appears on the 'EWB'
-        # matrix sheet above (ws_find) exactly as before, so the pass/fail record for these
-        # checks is not lost, only the bulky "here are all the matched documents" table that
-        # added no mismatch information here.
-        #
-        # BUG FIX (reported: a real "EWB doc NOT in e-invoice" gap was invisible on this sheet):
-        # #5 used to be listed alongside #1/#10 here on the assumption it also only lists matched
-        # docs -- it doesn't. #5's detail rows are, and have always been, the GAP list (docs with
-        # NO e-invoice match -- see gst_checks_monthly.run()'s #5), so excluding it here was
-        # silently hiding genuine mismatches. #5 removed from this exclusion; #28 (the inward
-        # mirror of #5, added alongside this fix) is a gap list too and was never excluded.
-        if f.rows and f.ref not in ("#1", "#10"):
-            detail_blocks.append(f)
-    for col, w in zip("ABCD", [6, 42, 10, 110]):
-        ws_find.column_dimensions[col].width = w
-    ws_find.freeze_panes = "A6"
-    ws_find.auto_filter.ref = f"A5:D{max(r-1, 5)}"
+def write_eway(ws_det, findings):
+    """The '<Month> EWB Detail' sheet: the per-check invoice / e-way bill rows of the 28-check matrix
+    (gst_checks_monthly.run()). The per-month summary matrix sheet is no longer written; FLAG / REVIEW
+    results of every check are still carried by the Master Dashboard."""
+    # Any check that attaches a header gets its block, with or without data rows, so the set of headings
+    # is the same every month. #1 and #10 are left out: their rows list MATCHED documents only.
+    detail_blocks = [f for f in findings if f.rows and f.ref not in ("#1", "#10")]
 
     # detail sheet
     rr = 1

@@ -285,14 +285,6 @@ async function callFullScrutiny(filePairs, bsPlData, onStarted) {
 async function callPdfToExcel(filePairs, onStarted) {
   return await callWorker("pdf_to_excel", { filePairs }, { onStarted, timeoutMs: FULL_SCRUTINY_TIMEOUT_MS });
 }
-async function callPdfExport(xlsxBytes, onStarted) {
-  // Reuses the long timeout — rendering every sheet of a full year's
-  // workbook to PDF is comparable in cost to the scrutiny run itself
-  // (~1 min native CPython on a real 92-sheet/127k-row workbook; budget
-  // more in-browser WASM).
-  return await callWorker("pdf_export", { xlsxBytes }, { onStarted, timeoutMs: FULL_SCRUTINY_TIMEOUT_MS });
-}
-
 // ---------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------
@@ -545,6 +537,7 @@ function showResult(cfg, r, extraLine) {
       ${ICONS.check}
       <p>${extraLine ? extraLine + "<br>" : ""}<span class="out-file">→ ${r.output_name}</span> (${kb} KB)</p>
     </div>
+    ${r.skipped && r.skipped.length ? `<div class="result-line error">${ICONS.warn}<p><strong>${r.skipped.length} file(s) NOT included</strong> (could not be read): ${r.skipped.map(escapeHtml).join(", ")}</p></div>` : ""}
     <div class="result-actions">
       <button class="btn small ghost" type="button" data-action="download">Download merged file</button>
       <button class="btn small danger" type="button" data-action="clear">Clear</button>
@@ -895,6 +888,11 @@ function renderScrutinyResult(result) {
   if (cancelledMatch) tiles += statTile("info", cancelledMatch[1], "Cancelled e-inv.");
   if (rectMatch) tiles += statTile("info", rectMatch[1], "Rectification pairs");
 
+  const problemMonths = (result.month_log || []).filter(r => r.status !== "PROCESSED" && r.status !== "IN QUARTER");
+  const monthWarning = problemMonths.length ? `
+      <div class="result-line error">${ICONS.warn}<p><strong>Check these months (details in the 'Month Processing Log' sheet):</strong><br>
+        ${problemMonths.map(r => escapeHtml(`${r.month}: ${r.status}${r.notes ? " - " + r.notes : ""}`)).join("<br>")}</p></div>` : "";
+
   const gstin = gstinField.value.trim();
   const fy = fyField.value.trim();
   const kb = (result.output_bytes.length / 1024).toFixed(0);
@@ -911,6 +909,7 @@ function renderScrutinyResult(result) {
         </div>
       </div>
       ${tiles ? `<div class="stat-row">${tiles}</div>` : ""}
+      ${monthWarning}
       <div class="download-row">
         <div>
           <div class="fname">${result.output_name}</div>
@@ -918,7 +917,6 @@ function renderScrutinyResult(result) {
         </div>
         <div class="download-btns">
           <button class="btn btn-primary" id="download-btn" type="button">Download Excel</button>
-          <button class="btn" id="download-pdf-btn" type="button">Download PDF</button>
         </div>
       </div>
       ${canonFiles.map((c, i) => `
@@ -947,35 +945,6 @@ function renderScrutinyResult(result) {
     if (btn) btn.addEventListener("click", () => downloadBytes(c.bytes, c.name));
   });
 
-  const pdfBtn = document.getElementById("download-pdf-btn");
-  const pdfName = result.output_name.replace(/\.xlsx$/i, ".pdf");
-  let pdfCache = null; // generated lazily, once — re-clicking re-downloads the same bytes instead of re-rendering
-  pdfBtn.addEventListener("click", async () => {
-    if (pdfCache) { downloadBytes(pdfCache, pdfName); return; }
-    const original = pdfBtn.innerHTML;
-    pdfBtn.disabled = true;
-    let tick = null;
-    const onStarted = () => {
-      const t0 = performance.now();
-      tick = setInterval(() => {
-        const secs = Math.round((performance.now() - t0) / 1000);
-        pdfBtn.innerHTML = `Rendering PDF… (${secs}s)`;
-      }, 1000);
-    };
-    pdfBtn.innerHTML = "Queued…";
-    try {
-      const pdfResult = await callPdfExport(result.output_bytes, onStarted);
-      pdfCache = pdfResult.output_bytes;
-      downloadBytes(pdfCache, pdfName);
-    } catch (err) {
-      console.error(err);
-      toast(`PDF export failed: ${String(err.message || err).split("\n")[0]}`);
-    } finally {
-      if (tick) clearInterval(tick);
-      pdfBtn.disabled = false;
-      pdfBtn.innerHTML = original;
-    }
-  });
   results.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
