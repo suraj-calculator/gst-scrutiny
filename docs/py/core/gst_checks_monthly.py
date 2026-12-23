@@ -943,7 +943,9 @@ def read_gstr1_invoices(path, month):
         d = inv.setdefault(no, dict(taxable=0.0, igst=0.0, cgst=0.0, sgst=0.0,
                                     invval=0.0, pos=pos_v,
                                     gstin=gstin_v,
-                                    rates=set()))
+                                    rates=set(), date=None))
+        if d.get("date") is None and raw_no not in (None, ""):
+            d["date"] = g(r, "Invoice date")     # display only (invoice-wise EWB/e-invoice gap blocks)
         d["taxable"] += num(g(r, "Taxable Value"))
         d["igst"] += num(g(r, "Integrated Tax"))
         d["cgst"] += num(g(r, "Central Tax"))

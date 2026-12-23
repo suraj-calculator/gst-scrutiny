@@ -198,6 +198,21 @@ def _clip(s):
     return s if len(s) <= _MAXLEN else s[:_MAXLEN - 3] + "..."
 
 
+_GAP_SOURCES = {   # invoice-wise blocks appended to every '<Month> EWB Detail' sheet (gst_checks_ewb_gaps)
+    "#29": "GSTR-2A (R2A merged, B2B sheet) invoices vs the inward E-Way-Bill files",
+    "#30": "GSTR-1 (b2b, sez, de) invoices vs the outward E-Way-Bill files",
+    "#31": "GSTR-2A (R2A merged, B2B sheet) invoices above Rs 50,000, IRN / Source columns",
+    "#32": "GSTR-1 (b2b, sez, de) invoices above Rs 50,000 vs the E-Invoice file",
+}
+_GAP_LOGIC = {
+    "#29": "each 2A invoice is looked up in the whole year's inward e-way bills by supplier GSTIN + document number, "
+           "then by running serial + date; no hit = MISSING.",
+    "#30": "each GSTR-1 invoice is looked up in the whole year's outward e-way bills by recipient GSTIN + document "
+           "number, then serial + date, then document number alone; no hit = MISSING.",
+    "#31": "a 2A invoice above Rs 50,000 is AVAILABLE when GSTR-2A carries an IRN or Source = E-Invoice.",
+    "#32": "a GSTR-1 invoice above Rs 50,000 is AVAILABLE when its number is in the E-Invoice file (any month).",
+}
+
 _BIG = 2000   # sheets with more data rows than this get ONE shared note instead of a per-row copy
 
 
@@ -217,15 +232,26 @@ def _annotate_rows(ws, name, hdr, col):
         if r > hdr and c < col and cell.value is not None:
             grid.setdefault(r, {})[c] = cell.value
     last = max(grid) if grid else hdr
-    big = (last - hdr) > _BIG
+    is_ewb = name.endswith("EWB Detail")
+    big = (last - hdr) > _BIG and not is_ewb    # EWB Detail is annotated per block, however long
     writes = []
+    block = None
     in_hsn = False
     for r in range(hdr + 1, last + 1):
         g = grid.get(r)
         if not g:
             continue
         text = None
-        if is_cmp:
+        if is_ewb:
+            m = re.match(r"(#\d+)\s", str(g.get(1) or "").strip())
+            if m:
+                block = m.group(1)
+            if block in _GAP_SOURCES:
+                text = (f"Source: {_GAP_SOURCES[block]}. Logic: {_GAP_LOGIC[block]} "
+                        "Code: gst_checks_ewb_gaps.build.")
+        if text is not None:
+            pass
+        elif is_cmp:
             if str(g.get(1) or "").startswith("HSN RATE REVIEW"):
                 in_hsn = True
             if in_hsn:

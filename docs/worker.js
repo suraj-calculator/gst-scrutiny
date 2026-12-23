@@ -29,6 +29,7 @@ const PY_FILES = [
   "core/gst_checks_forensic.py",
   "core/gst_checks_hsn_fraud.py",
   "core/gst_checks_monthly.py",
+  "core/gst_checks_ewb_gaps.py",
   "core/gst_config.py",
   "core/gst_core.py",
   "core/canonical_common.py",

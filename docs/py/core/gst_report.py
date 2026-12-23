@@ -469,13 +469,18 @@ def write_analysis14(ws, findings):
                 ws.column_dimensions[col].width = want
 
 
-def write_eway(ws_det, findings):
+def write_eway(ws_det, findings, extra_blocks=None):
     """The '<Month> EWB Detail' sheet: the per-check invoice / e-way bill rows of the 28-check matrix
     (gst_checks_monthly.run()). The per-month summary matrix sheet is no longer written; FLAG / REVIEW
     results of every check are still carried by the Master Dashboard."""
     # Any check that attaches a header gets its block, with or without data rows, so the set of headings
     # is the same every month. #1 and #10 are left out: their rows list MATCHED documents only.
     detail_blocks = [f for f in findings if f.rows and f.ref not in ("#1", "#10")]
+    # invoice-wise EWB / e-invoice gap blocks (#29-#32): always shown, even when NOT TESTED, so every
+    # month's sheet carries the same four headings; they also print their explanatory text.
+    extra_blocks = list(extra_blocks or [])
+    detail_blocks += extra_blocks
+    extra_ids = {id(f) for f in extra_blocks}
 
     # detail sheet
     rr = 1
@@ -488,6 +493,11 @@ def write_eway(ws_det, findings):
     max_cols = 5
     for f in detail_blocks:
         ws_det.cell(rr, 1, f"{f.ref}  {f.title}  [{f.sev}]").font = Font(bold=True, color="1F3864"); rr += 1
+        if id(f) in extra_ids:
+            ws_det.cell(rr, 1, f.detail).font = Font(size=9, italic=True); rr += 1
+            if not f.rows:
+                rr += 1
+                continue
         head = f.rows[0]
         max_cols = max(max_cols, len(head))
         for j, h in enumerate(head, 1):
@@ -501,6 +511,9 @@ def write_eway(ws_det, findings):
                 c = ws_det.cell(rr, j, v); c.border = BORDER; c.font = Font(size=10)
                 if isinstance(v, (int, float)):
                     c.number_format = "#,##0.00"
+                if j == 1 and id(f) in extra_ids and v in ("MISSING", "AVAILABLE"):
+                    c.fill = PatternFill("solid", fgColor="FFC7CE" if v == "MISSING" else "C6EFCE")
+                    c.font = Font(size=10, bold=True, color="9C0006" if v == "MISSING" else "006100")
             rr += 1
         rr += 1
     # column widths: wide enough for the enriched multi-column tables (doc-no/GSTIN/name/note

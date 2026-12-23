@@ -55,6 +55,7 @@ CHANGELOG (this revision):
 import gst_parsers_returns as raw
 import gst_checks_monthly as ana
 import gst_checks_monthly as eway
+import gst_checks_ewb_gaps as gaps
 import gst_parsers_returns as g2b
 import gst_parsers_returns as ewbp
 import gst_parsers_returns as amd
@@ -155,6 +156,7 @@ def run_month(month_label, files, ewb_out_annual_rows, ewb_in_annual_rows,
         cancelled_einvoices=cancelled_this_month, einv_cancel_col_found=einv_column_found,
         einv_available=einv_available_this_month,
         g1_named_invnos=set(k[0] for k in g1.get("lines", {}).keys() if k[0]),
+        ewb_gap_g1inv=g1inv, ewb_gap_einv=einv_ew,   # inputs for the invoice-wise EWB/e-invoice gap blocks
         meta=dict(
             ewb_out_n=len(ewb_out), ewb_in_n=len(ewb_in),
             twob_src=b2b_ew.get("_source"), twob_file=b2b_ew.get("_file"),
@@ -2570,6 +2572,32 @@ def main(folder="."):
     # gst_eway_recon.run()'s docstring for why that distinction matters.
     ewb_out_rows = [r for f in res["ewb_out_files"] for r in ewbp.parse_annual_ewb(f)]
     ewb_in_rows = [r for f in res["ewb_in_files"] for r in ewbp.parse_annual_ewb(f)]
+    # The same e-way bill can sit in two of the exported files (overlapping download windows): count it once.
+    def _once(rows):
+        seen, out = set(), []
+        for r in rows:
+            k = str(r.get("ewbno") or "").strip()
+            if k and k in seen:
+                continue
+            seen.add(k)
+            out.append(r)
+        return out
+    ewb_out_rows, ewb_in_rows = _once(ewb_out_rows), _once(ewb_in_rows)
+    # The portal's MIS exports can list an e-way bill in the "wrong" direction file (e.g. the taxpayer's own
+    # dispatch repeated in the inward report). An inward e-way bill whose SENDER is the taxpayer is an outward
+    # movement, and vice versa; left in place it is reported as an inward bill with no GSTR-2B / 2A invoice.
+    _own = (res.get("self_gstin") or "").strip().upper()
+    if _own:
+        _wrong_in = [r for r in ewb_in_rows if str(r.get("from_gstin") or "").strip().upper() == _own]
+        _wrong_out = [r for r in ewb_out_rows if str(r.get("to_gstin") or "").strip().upper() == _own
+                      and str(r.get("from_gstin") or "").strip().upper() != _own]
+        if _wrong_in or _wrong_out:
+            ewb_in_rows = [r for r in ewb_in_rows if r not in _wrong_in]
+            ewb_out_rows = [r for r in ewb_out_rows if r not in _wrong_out]
+            print(f"  [info] e-way bill direction: ignored {len(_wrong_in)} row(s) in the INWARD file sent by the "
+                  f"taxpayer's own GSTIN and {len(_wrong_out)} row(s) in the OUTWARD file addressed to it "
+                  f"(EWB no.: {', '.join(sorted({str(r.get('ewbno')) for r in _wrong_in + _wrong_out}))}) -- they "
+                  f"belong to the other direction.")
     ewb_out_file_supplied = bool(res["ewb_out_files"])
     ewb_in_file_supplied = bool(res["ewb_in_files"])
 
@@ -2958,6 +2986,9 @@ def main(folder="."):
                             f"{', '.join(m for m, _ in run_errors)} -- see 'Month Processing Log' ***")
         ws_dash.cell(3, 1).font = Font(size=10, bold=True, color="C00000")
 
+    _einv_fy = {}          # every processed month's e-invoices: e-invoice matching is FY-wide
+    for _r in month_results:
+        _einv_fy.update(_r.get("ewb_gap_einv") or {})
     _hsn_rows_cache = {}   # keyed by resolved GSTR-1 file path -- avoids re-parsing the same
                            # merged file once per month when several months share one file
     for res_m in month_results:
@@ -2980,7 +3011,17 @@ def main(folder="."):
         # REVIEW" table -- genuinely duplicate data, one raw Table-12 dump, one a rate-review
         # table, both keyed off the identical per-month HSN rows. `write_hsn_detail()` itself is
         # left defined (unused) rather than deleted, in case it's wanted again later.
-        uni.write_eway(wb.create_sheet(sheet_name("EWB Detail", m)), res_m["findings27"])
+        # invoice-wise EWB / e-invoice gap blocks (#29-#32); a failure here must never cost the sheet itself
+        try:
+            gap_blocks = gaps.build(
+                m, res_m.get("ewb_gap_g1inv") or {}, res_m.get("ewb_gap_einv") or {}, _einv_fy,
+                r2a_data, ewb_out_rows, ewb_in_rows, res["self_gstin"],
+                ewb_out_file_supplied, ewb_in_file_supplied, bool(res_m.get("einv_available")))
+        except Exception as ex:
+            print(f"  *** invoice-wise EWB/e-invoice gap blocks failed for {m}: {ex!r} -- sheet written without them. ***")
+            gap_blocks = [eway.F("#29", "Invoice-wise EWB / e-invoice gap blocks", "SKIP",
+                                 f"NOT TESTED: this layer failed for {m}: {ex!r}. Every other check ran normally.", [])]
+        uni.write_eway(wb.create_sheet(sheet_name("EWB Detail", m)), res_m["findings27"], gap_blocks)
 
     write_doc_series(wb.create_sheet("Doc-Series Integrity"), month_results)
     write_rectification_sheet(wb.create_sheet("Rectification Pairs"), rect_pairs, annual_data["bo"]["drc_payments"])

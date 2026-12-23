@@ -777,7 +777,9 @@ def read_gstr1_invoices(path, month):
         pos_v = last_pos if last_no is not None else _s(r["pos"])
         gstin_v = last_gstin if last_no is not None else str(raw_gstin or "").strip()
         d = inv.setdefault(no, dict(taxable=0.0, igst=0.0, cgst=0.0, sgst=0.0, invval=0.0, pos=pos_v, gstin=gstin_v,
-                                    rates=set()))
+                                    rates=set(), date=None))
+        if d.get("date") is None and raw_no not in (None, ""):
+            d["date"] = r["invdate"]             # display only (invoice-wise EWB/e-invoice gap blocks)
         d["taxable"] += _f(r["taxable"])
         d["igst"] += _f(r["igst"])
         d["cgst"] += _f(r["cgst"])
